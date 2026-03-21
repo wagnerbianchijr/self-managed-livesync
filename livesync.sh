@@ -11,6 +11,7 @@
 #   ./livesync.sh logs    [--follow] [--errors]
 #   ./livesync.sh status
 #   ./livesync.sh verify  [--checksum] — compare data between SOURCE and TARGET
+#   ./livesync.sh reconcile [--table <t>] — fix mismatched tables via re-sync
 #   ./livesync.sh check   — verify and install prerequisites
 #
 set -euo pipefail
@@ -69,8 +70,8 @@ die()     { err "$@"; exit 1; }
 # postgres://user:secret@host:5432/db → postgres://user:***@host:5432/db
 mask_uri() {
   local uri="$1"
-  if [[ "$uri" =~ ^([^:]+://[^:]+:)[^@]+(@.*)$ ]]; then
-    echo "${BASH_REMATCH[1]}***${BASH_REMATCH[2]}"
+  if [[ "$uri" =~ ^([^:]+://[^:]+:)(.+)(@[^@]+)$ ]]; then
+    echo "${BASH_REMATCH[1]}***${BASH_REMATCH[3]}"
   else
     echo "$uri"
   fi
@@ -250,6 +251,7 @@ COMMANDS
   check               Verify and install prerequisites (Docker, psql, pg_dump, curl).
   check-connectivity  Test connectivity to SOURCE and TARGET databases.
   verify              Compare row counts (and checksums) between SOURCE and TARGET.
+  reconcile           Fix mismatched tables: drop subscription, truncate, re-sync.
   update-check        Check Docker Hub for newer image versions.
 
 GLOBAL OPTIONS (must appear before the command)
@@ -275,6 +277,16 @@ VERIFY OPTIONS
   --checksum                  Enable per-table md5 checksum comparison
   --checksum-max-rows <n>     Skip checksum for tables with more than n rows
                               (default: 1000000)
+
+RECONCILE OPTIONS
+  --env-file <path>           Path to .env file (default: ~/.live-sync.env)
+  --checksum                  Use checksums to detect mismatches (more accurate)
+  --checksum-max-rows <n>     Skip checksum for tables exceeding n rows
+  --table <schema.table>      Reconcile specific table(s) (repeatable)
+  --all                       Reconcile all tables (skip verification step)
+  --dry-run                   Show what would happen without making changes
+  --no-restart                Skip container stop/start
+  --yes, -y                   Skip confirmation prompt
 
 START OPTIONS
   --env-file <path>         Path to .env file (default: ~/.live-sync.env)
@@ -1085,11 +1097,39 @@ format_number() {
   printf "%'d" "$n" 2>/dev/null || echo "$n"
 }
 
+# Drop subscription on TARGET (so livesync can recreate it cleanly)
+drop_subscription() {
+  local target="$1" subscription="$2"
+  info "Dropping subscription '${subscription}' on TARGET..."
+  psql "$target" -c "DROP SUBSCRIPTION IF EXISTS ${subscription};" 2>&1
+}
+
+# Truncate specified tables on TARGET
+truncate_tables() {
+  local target="$1"
+  shift
+  local tables=("$@")
+
+  local table_list
+  table_list=$(IFS=','; echo "${tables[*]}")
+  table_list="${table_list//,/, }"
+
+  info "Truncating ${#tables[@]} table(s) on TARGET..."
+  local csv
+  csv=$(IFS=','; echo "${tables[*]}")
+  psql "$target" -v ON_ERROR_STOP=1 -c "TRUNCATE ${csv};" 2>&1
+}
+
 # Verify data consistency between SOURCE and TARGET
+# Populates global MISMATCHED_TABLES=() array with schema.table names that differ
+MISMATCHED_TABLES=()
+
 verify_data() {
   local source="$1" target="$2" do_checksum="$3" checksum_max_rows="$4"
   shift 4
   local schemas=("$@")
+
+  MISMATCHED_TABLES=()
 
   local schemas_display
   schemas_display=$(IFS=','; echo "${schemas[*]}")
@@ -1141,6 +1181,7 @@ verify_data() {
       diff_str="ERR"
       count_status="err"
       mismatches=$((mismatches + 1))
+      MISMATCHED_TABLES+=("$table")
     else
       local diff=$((tgt_count - src_count))
       if [[ $diff -eq 0 ]]; then
@@ -1150,10 +1191,12 @@ verify_data() {
         diff_str="+${diff}"
         count_status="mismatch"
         mismatches=$((mismatches + 1))
+        MISMATCHED_TABLES+=("$table")
       else
         diff_str="${diff}"
         count_status="mismatch"
         mismatches=$((mismatches + 1))
+        MISMATCHED_TABLES+=("$table")
       fi
     fi
 
@@ -1179,6 +1222,12 @@ verify_data() {
         else
           cksum_str="SRC:${src_cksum} TGT:${tgt_cksum}"
           checksum_mismatches=$((checksum_mismatches + 1))
+          # Add to mismatched list if not already there (count may have matched)
+          local already=false
+          for mt in "${MISMATCHED_TABLES[@]}"; do
+            [[ "$mt" == "$table" ]] && already=true && break
+          done
+          [[ "$already" == "false" ]] && MISMATCHED_TABLES+=("$table")
         fi
       fi
     fi
@@ -1261,6 +1310,169 @@ cmd_verify() {
   verify_data "$SOURCE" "$TARGET" "$do_checksum" "$checksum_max_rows" "${SCHEMAS[@]}"
 }
 
+# ─── Command: reconcile ────────────────────────────────────────────────────
+cmd_reconcile() {
+  local env_file="$DEFAULT_ENV_FILE"
+  local do_checksum=false
+  local checksum_max_rows=1000000
+  local specific_tables=()
+  local reconcile_all=false
+  local dry_run=false
+  local no_restart=false
+  local skip_confirm=false
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --env-file)           env_file="$2";            shift 2 ;;
+      --checksum)           do_checksum=true;          shift ;;
+      --checksum-max-rows)  checksum_max_rows="$2";    shift 2 ;;
+      --table)              specific_tables+=("$2");   shift 2 ;;
+      --all)                reconcile_all=true;         shift ;;
+      --dry-run)            dry_run=true;               shift ;;
+      --no-restart)         no_restart=true;            shift ;;
+      --yes|-y)             skip_confirm=true;          shift ;;
+      -h|--help)            usage ;;
+      *)                    die "Unknown option: $1" ;;
+    esac
+  done
+
+  # --table and --all are mutually exclusive
+  if [[ ${#specific_tables[@]} -gt 0 && "$reconcile_all" == "true" ]]; then
+    die "--table and --all are mutually exclusive"
+  fi
+
+  load_env_file "$env_file"
+
+  # Banner
+  echo ""
+  if [[ "$dry_run" == "true" ]]; then
+    info "=========================================="
+    info "  Live-Sync Reconciliation (DRY RUN)"
+    info "=========================================="
+  else
+    info "=========================================="
+    info "  Live-Sync Reconciliation"
+    info "=========================================="
+  fi
+  echo ""
+  info "SOURCE: $(mask_uri "$SOURCE")"
+  info "TARGET: $(mask_uri "$TARGET")"
+  echo ""
+
+  # Determine tables to reconcile
+  local tables_to_reconcile=()
+
+  if [[ ${#specific_tables[@]} -gt 0 ]]; then
+    # Validate each table exists on SOURCE
+    for t in "${specific_tables[@]}"; do
+      local count
+      count=$(psql "$SOURCE" -tAX -c \
+        "SELECT count(*) FROM pg_tables WHERE schemaname || '.' || tablename = '${t}';") \
+        || die "Cannot reach SOURCE database"
+      if [[ "$count" -eq 0 ]]; then
+        die "Table '${t}' not found on SOURCE"
+      fi
+    done
+    tables_to_reconcile=("${specific_tables[@]}")
+
+  elif [[ "$reconcile_all" == "true" ]]; then
+    local all_tables
+    all_tables=$(list_tables "$SOURCE" "${SCHEMAS[@]}")
+    if [[ -z "$all_tables" ]]; then
+      warn "No tables found in specified schema(s)"
+      return 0
+    fi
+    while IFS= read -r t; do
+      [[ -n "$t" ]] && tables_to_reconcile+=("$t")
+    done <<< "$all_tables"
+
+  else
+    # Run verify to find mismatches
+    info "Running verification to identify mismatched tables..."
+    echo ""
+    MISMATCHED_TABLES=()
+    verify_data "$SOURCE" "$TARGET" "$do_checksum" "$checksum_max_rows" "${SCHEMAS[@]}" || true
+    echo ""
+
+    if [[ ${#MISMATCHED_TABLES[@]} -eq 0 ]]; then
+      ok "All tables are consistent — nothing to reconcile"
+      return 0
+    fi
+    tables_to_reconcile=("${MISMATCHED_TABLES[@]}")
+  fi
+
+  # Show plan
+  local table_count=${#tables_to_reconcile[@]}
+  info "Tables to reconcile (${table_count}):"
+  for t in "${tables_to_reconcile[@]}"; do
+    local rc
+    rc=$(get_row_count "$SOURCE" "$t" 2>/dev/null) || rc="?"
+    echo "    ${t}  (${rc} rows on SOURCE)"
+  done
+  echo ""
+
+  # Dry-run exit
+  if [[ "$dry_run" == "true" ]]; then
+    info "[dry-run] Would stop livesync container"
+    info "[dry-run] Would drop subscription '${SUBSCRIPTION}' on TARGET"
+    info "[dry-run] Would truncate ${table_count} table(s) on TARGET"
+    info "[dry-run] Would restart livesync container (recreates subscription with copy_data=true)"
+    return 0
+  fi
+
+  # Confirmation
+  if [[ "$skip_confirm" != "true" ]]; then
+    printf "%b" "${YELLOW}This will DROP the subscription '${SUBSCRIPTION}', TRUNCATE ${table_count} table(s) on TARGET, and restart livesync.${NC}\n"
+    printf "%b" "${YELLOW}Livesync will re-sync ALL tables from SOURCE (not just the mismatched ones).${NC}\n"
+    read -rp "Continue? (y/N) " confirm
+    if [[ ! "$confirm" =~ ^[Yy] ]]; then
+      info "Aborted"
+      return 0
+    fi
+  fi
+  echo ""
+
+  # Step 1: Stop livesync container
+  local was_running=false
+  if docker ps -q -f "name=${CONTAINER_NAME}" 2>/dev/null | grep -q .; then
+    was_running=true
+  fi
+  stop_container
+  echo ""
+
+  # Step 2: Drop subscription on TARGET
+  if ! drop_subscription "$TARGET" "$SUBSCRIPTION"; then
+    warn "Failed to drop subscription (may not exist). Continuing..."
+  fi
+  echo ""
+
+  # Step 3: Truncate mismatched tables on TARGET
+  if ! truncate_tables "$TARGET" "${tables_to_reconcile[@]}"; then
+    err "Failed to truncate tables on TARGET."
+    err "This may be due to foreign key constraints. Try using --all to reconcile all tables,"
+    err "or include the referencing tables with --table."
+    return 1
+  fi
+  ok "Tables truncated successfully"
+  echo ""
+
+  # Step 4: Restart livesync container (recreates subscription + initial copy)
+  if [[ "$no_restart" != "true" ]]; then
+    info "Restarting livesync container (will recreate subscription and re-sync data)..."
+    start_container "$LIVESYNC_IMAGE" "$PUBLICATION" "$SUBSCRIPTION" "$SOURCE" "$TARGET"
+  else
+    info "Skipping container restart (--no-restart). Start manually with:"
+    info "  ./livesync.sh start"
+  fi
+
+  echo ""
+  ok "Reconciliation complete!"
+  info "Livesync will now re-sync all tables from SOURCE. Monitor progress with:"
+  info "  ./livesync.sh logs --follow"
+  info "After sync completes, verify with:"
+  info "  ./livesync.sh verify --checksum"
+}
+
 # ─── Command: update-check ─────────────────────────────────────────────────
 cmd_update_check() {
   local env_file="$DEFAULT_ENV_FILE"
@@ -1330,6 +1542,7 @@ main() {
     check)               cmd_check "$@" ;;
     check-connectivity)  cmd_check_connectivity "$@" ;;
     verify)              cmd_verify "$@" ;;
+    reconcile)           cmd_reconcile "$@" ;;
     update-check)   cmd_update_check "$@" ;;
     -h|--help|help) usage ;;
     *)       die "Unknown command: ${command}. Run './livesync.sh --help' for usage." ;;

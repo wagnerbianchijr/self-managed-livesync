@@ -21,6 +21,7 @@ This single-file Bash script handles the full lifecycle: prerequisite installati
   - [check](#check)
   - [check-connectivity](#check-connectivity)
   - [verify](#verify)
+  - [reconcile](#reconcile)
   - [update-check](#update-check)
 - [Global Options](#global-options)
 - [Setup Flow](#setup-flow)
@@ -48,6 +49,7 @@ This single-file Bash script handles the full lifecycle: prerequisite installati
 5. Dumps the schema from SOURCE and restores it on TARGET
 6. Starts the live-sync container to replicate data
 7. Provides tools to verify data consistency after replication
+8. Reconciles data mismatches by re-syncing affected tables
 
 ---
 
@@ -116,6 +118,9 @@ The following tools are required. The `check` command will detect missing tools 
 
 # 5. Verify data consistency
 ./livesync.sh verify --checksum
+
+# 6. Fix mismatches (if any)
+./livesync.sh reconcile
 ```
 
 ---
@@ -345,6 +350,105 @@ Compare data between SOURCE and TARGET to confirm replication consistency.
 The checksum is computed by hashing each row independently (`md5(row::text)`), sorting the hashes, and aggregating them into a single md5. This is **order-independent**, so it works correctly even when SOURCE and TARGET have different physical row ordering.
 
 Tables exceeding `--checksum-max-rows` are skipped to avoid long-running queries. Adjust this threshold based on your tolerance for verification time.
+
+---
+
+### reconcile
+
+Fix data mismatches between SOURCE and TARGET by dropping the subscription, truncating affected tables, and restarting livesync for a clean re-sync.
+
+```bash
+./livesync.sh reconcile [options]
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--checksum` | disabled | Use checksums to detect mismatches (more accurate) |
+| `--checksum-max-rows <n>` | `1000000` | Skip checksum for tables exceeding n rows |
+| `--table <schema.table>` | | Reconcile specific table(s) — can be repeated |
+| `--all` | | Reconcile all tables (skips the verification step) |
+| `--dry-run` | | Show what would happen without making changes |
+| `--no-restart` | | Skip container stop/start |
+| `--yes`, `-y` | | Skip confirmation prompt |
+| `--env-file <path>` | `~/.live-sync.env` | Path to environment file |
+
+> **Note:** `--table` and `--all` are mutually exclusive.
+
+**How it works:**
+
+1. **Detect mismatches** — runs `verify` to find tables with row count or checksum differences (or uses `--table`/`--all` to skip this step)
+2. **Stop the livesync container** — pauses replication (the replication slot on SOURCE keeps tracking WAL changes)
+3. **Drop the subscription** on TARGET — removes the stale replication state
+4. **Truncate mismatched tables** on TARGET — clears the inconsistent data
+5. **Restart the livesync container** — recreates the subscription with `copy_data=true`, which triggers PostgreSQL's built-in initial table sync for all tables, then seamlessly transitions to streaming replication
+
+This approach avoids duplicate key errors that would occur if the subscription simply resumed and replayed WAL transactions over already-copied data.
+
+> **Trade-off:** Dropping and recreating the subscription re-syncs **all** tables, not just the mismatched ones. This guarantees correctness at the cost of re-copying tables that were already consistent.
+
+**Examples:**
+
+```bash
+# Auto-detect mismatches and reconcile
+./livesync.sh reconcile
+
+# Reconcile with checksum-based mismatch detection
+./livesync.sh reconcile --checksum
+
+# Reconcile a specific table
+./livesync.sh reconcile --table public.orders
+
+# Reconcile multiple specific tables
+./livesync.sh reconcile --table public.orders --table public.customers
+
+# Re-sync all tables without checking for mismatches
+./livesync.sh reconcile --all --yes
+
+# Preview what would happen
+./livesync.sh reconcile --dry-run --checksum
+```
+
+**Example output:**
+
+```
+[INFO]  ==========================================
+[INFO]    Live-Sync Reconciliation
+[INFO]  ==========================================
+
+[INFO]  SOURCE: postgres://user:***@source-host:5432/mydb
+[INFO]  TARGET: postgres://tsdbadmin:***@target-host:38529/tsdb
+
+[INFO]  Running verification to identify mismatched tables...
+
+  TABLE                                              SOURCE          TARGET       DIFF
+  public.orders                                       148,230          148,112       -118
+  public.customers                                     12,001           12,001          0
+
+[ERROR] 1 row count mismatch(es), 0 checksum mismatch(es) out of 2 table(s)
+
+[INFO]  Tables to reconcile (1):
+    public.orders  (148230 rows on SOURCE)
+
+This will DROP the subscription 'tiger_livesync_sub', TRUNCATE 1 table(s) on TARGET, and restart livesync.
+Livesync will re-sync ALL tables from SOURCE (not just the mismatched ones).
+Continue? (y/N) y
+
+[INFO]  Stopping container 'livesync'...
+[OK]    Container stopped
+
+[INFO]  Dropping subscription 'tiger_livesync_sub' on TARGET...
+[INFO]  Truncating 1 table(s) on TARGET...
+[OK]    Tables truncated successfully
+
+[INFO]  Restarting livesync container (will recreate subscription and re-sync data)...
+[OK]    Container 'livesync' is running
+
+[OK]    Reconciliation complete!
+[INFO]  Livesync will now re-sync all tables from SOURCE. Monitor progress with:
+[INFO]    ./livesync.sh logs --follow
+[INFO]  After sync completes, verify with:
+[INFO]    ./livesync.sh verify --checksum
+```
 
 ---
 
@@ -602,7 +706,7 @@ The test suite validates all commands, options, and edge cases without requiring
 bash test_livesync.sh
 ```
 
-**Coverage (64 tests across 18 categories):**
+**Coverage (69 tests across 19 categories):**
 
 | Category | Tests | Description |
 |----------|-------|-------------|
@@ -624,6 +728,7 @@ bash test_livesync.sh
 | Log-file | 4 | File creation, timestamps, color stripping, session header |
 | Env round-trip | 2 | Save and load SCHEMAS as CSV |
 | Semver compare | 10 | Equal, greater, less, alpha suffixes, mixed prefixes |
+| Reconcile | 5 | Help, unknown option, mutual exclusion, missing env, dry-run |
 
 ---
 
@@ -677,7 +782,8 @@ If `verify` reports row count or checksum mismatches:
 
 1. Check if replication is still catching up: `./livesync.sh logs --follow`
 2. Wait for replication lag to reach zero, then re-run `./livesync.sh verify`
-3. If mismatches persist, check for tables excluded from the publication or schema differences
+3. If mismatches persist, use `./livesync.sh reconcile` to fix them — this drops the subscription, truncates affected tables, and restarts livesync for a clean re-sync
+4. If reconcile fails with FK constraint errors, use `./livesync.sh reconcile --all` to re-sync all tables together
 
 ### Re-running setup after failure
 

@@ -122,8 +122,8 @@ echo ""
 echo -e "${YELLOW}5. Setup: parameter display (dry-run, skip prereqs exit)${NC}"
 # These will fail at prerequisites (Docker daemon not running) but we can still test
 # what gets printed before that point.
-run_test_match "setup: shows SOURCE (masked)"       1 "SOURCE:.*@\\*\\*\\*"    bash "$SCRIPT" setup --source "$SRC" --target "$TGT" --schema s1 --skip-update-check
-run_test_match "setup: shows TARGET (masked)"       1 "TARGET:.*@\\*\\*\\*"    bash "$SCRIPT" setup --source "$SRC" --target "$TGT" --schema s1 --skip-update-check
+run_test_match "setup: shows SOURCE (masked)"       1 "SOURCE:.*:\\*\\*\\*@"    bash "$SCRIPT" setup --source "$SRC" --target "$TGT" --schema s1 --skip-update-check
+run_test_match "setup: shows TARGET (masked)"       1 "TARGET:.*:\\*\\*\\*@"    bash "$SCRIPT" setup --source "$SRC" --target "$TGT" --schema s1 --skip-update-check
 run_test_match "setup: shows single schema"         1 "SCHEMA.*s1"             bash "$SCRIPT" setup --source "$SRC" --target "$TGT" --schema s1 --skip-update-check
 run_test_match "setup: shows multiple schemas"      1 "SCHEMA.*s1, s2"         bash "$SCRIPT" setup --source "$SRC" --target "$TGT" --schema s1 --schema s2 --skip-update-check
 run_test_match "setup: shows three schemas"         1 "SCHEMA.*s1, s2, s3"     bash "$SCRIPT" setup --source "$SRC" --target "$TGT" --schema s1 --schema s2 --schema s3 --skip-update-check
@@ -286,6 +286,15 @@ test_semver "v2.0.0"  "v1.9.9"        1 "v2 > v1.9.9"
 test_semver "v0.0.1"  "v0.0.2"        2 "patch bump"
 test_semver "0.13.0"  "0.13.0"        0 "no v prefix, equal"
 test_semver "v0.13.0" "0.13.0"        0 "mixed v prefix, equal"
+echo ""
+
+# ── 19. Reconcile command ─────────────────────────────────────────────────
+echo -e "${YELLOW}19. Reconcile command${NC}"
+run_test_match "reconcile: help shows reconcile"   0 "reconcile"       bash "$SCRIPT" --help
+run_test_match "reconcile: unknown option"         1 "Unknown option"  bash "$SCRIPT" reconcile --bogus
+run_test_match "reconcile: --table and --all"      1 "mutually exclusive" bash "$SCRIPT" reconcile --table public.t1 --all --env-file "$ENV_FILE"
+run_test_match "reconcile: missing env file"       1 "Environment file not found" bash "$SCRIPT" reconcile --env-file /tmp/nonexistent-$$.env
+run_test_match "reconcile: dry-run banner"         1 "DRY RUN"        bash "$SCRIPT" reconcile --table public.t1 --dry-run --env-file "$ENV_FILE"
 echo ""
 
 # ── Summary ───────────────────────────────────────────────────────────────
