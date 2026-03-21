@@ -1,0 +1,1339 @@
+#!/usr/bin/env bash
+#
+# livesync.sh — Automated setup for TimescaleDB Live-Sync (logical replication)
+#
+# Usage:
+#   ./livesync.sh [--log-file <path>] <command> [options]
+#
+#   ./livesync.sh setup   --source <conn> --target <conn> --schema <name> [--schema <name2> ...] [options]
+#   ./livesync.sh start   [--env-file <path>]
+#   ./livesync.sh stop
+#   ./livesync.sh logs    [--follow] [--errors]
+#   ./livesync.sh status
+#   ./livesync.sh verify  [--checksum] — compare data between SOURCE and TARGET
+#   ./livesync.sh check   — verify and install prerequisites
+#
+set -euo pipefail
+
+# ─── Defaults ────────────────────────────────────────────────────────────────
+DEFAULT_PUBLICATION="tiger_livesync_pub"
+DEFAULT_SUBSCRIPTION="tiger_livesync_sub"
+DEFAULT_LIVESYNC_REPO="timescale/live-sync"
+DEFAULT_LIVESYNC_TAG="v0.13.0"
+DEFAULT_LIVESYNC_IMAGE="${DEFAULT_LIVESYNC_REPO}@sha256:b6ed48cd6667f789775d36360c4a804ace57b63f4c600cb0764c37ad8370e92c"
+DEFAULT_PG_REPO="postgres"
+DEFAULT_PG_TAG="18-alpine"
+DEFAULT_PG_IMAGE="${DEFAULT_PG_REPO}:${DEFAULT_PG_TAG}"
+DEFAULT_ENV_FILE="$HOME/.live-sync.env"
+CONTAINER_NAME="livesync"
+DUMP_DIR="/tmp/livesync-dump"
+DEFAULT_LOG_FILE=""
+SKIP_UPDATE_CHECK=false
+
+# ─── Colors ──────────────────────────────────────────────────────────────────
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+CYAN='\033[0;36m'
+NC='\033[0m' # No Color
+
+# ─── Logging ──────────────────────────────────────────────────────────────
+# Set up logging to file. Output is tee'd: user sees colored output on the
+# terminal while a timestamp-prefixed, color-stripped copy goes to the file.
+setup_logging() {
+  local log_file="$1"
+
+  # Create parent directory if needed
+  local log_dir
+  log_dir=$(dirname "$log_file")
+  mkdir -p "$log_dir"
+
+  # Write header
+  echo "──── livesync.sh log started at $(date -u '+%d/%b/%Y:%H:%M:%S %z') ────" >> "$log_file"
+
+  # Redirect stdout and stderr through tee, stripping ANSI colors for the file
+  # Timestamps use Apache Common Log Format: [21/Mar/2026:18:01:57 +0000]
+  exec > >(tee >(sed 's/\x1b\[[0-9;]*m//g' | while IFS= read -r line; do
+    echo "[$(date '+%d/%b/%Y:%H:%M:%S %z')] $line"
+  done >> "$log_file")) 2>&1
+}
+
+# ─── Helpers ──────────────────────────────────────────────────────────────
+info()    { echo -e "${CYAN}[INFO]${NC}  $*"; }
+ok()      { echo -e "${GREEN}[OK]${NC}    $*"; }
+warn()    { echo -e "${YELLOW}[WARN]${NC}  $*"; }
+err()     { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+die()     { err "$@"; exit 1; }
+
+# Mask password in a postgres:// URI for safe logging
+# postgres://user:secret@host:5432/db → postgres://user:***@host:5432/db
+mask_uri() {
+  local uri="$1"
+  if [[ "$uri" =~ ^([^:]+://[^:]+:)[^@]+(@.*)$ ]]; then
+    echo "${BASH_REMATCH[1]}***${BASH_REMATCH[2]}"
+  else
+    echo "$uri"
+  fi
+}
+
+# ─── Version check helpers ─────────────────────────────────────────────────
+# semver_compare v1 v2 → exit code: 0=equal, 1=v1>v2, 2=v1<v2
+semver_compare() {
+  local v1="${1#v}" v2="${2#v}"
+  if [[ "$v1" == "$v2" ]]; then return 0; fi
+
+  local IFS='.'
+  local -a a=($v1) b=($v2)
+  local i
+  for i in 0 1 2; do
+    # Strip any alpha/rc suffix for numeric comparison
+    local na="${a[$i]%%[-+]*}" nb="${b[$i]%%[-+]*}"
+    na="${na:-0}"; nb="${nb:-0}"
+    if (( na > nb )); then return 1; fi
+    if (( na < nb )); then return 2; fi
+  done
+  # Numeric parts equal — version without suffix > version with suffix (e.g. 0.14.0 > 0.14.0-alpha)
+  local suf_a="${v1#"${v1%%[-+]*}"}" suf_b="${v2#"${v2%%[-+]*}"}"
+  if [[ -z "$suf_a" && -n "$suf_b" ]]; then return 1; fi
+  if [[ -n "$suf_a" && -z "$suf_b" ]]; then return 2; fi
+  return 0
+}
+
+# Fetch latest release tag for timescale/live-sync from Docker Hub
+fetch_latest_tag() {
+  local repo="$1"
+  local url="https://hub.docker.com/v2/repositories/${repo}/tags/?page_size=50&ordering=last_updated"
+  local response
+  response=$(curl -sf --connect-timeout 5 --max-time 10 "$url" 2>/dev/null) || return 1
+
+  local tag=""
+  if command -v jq &>/dev/null; then
+    tag=$(echo "$response" | jq -r '.results[].name' 2>/dev/null \
+      | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+      | sort -V \
+      | tail -1)
+  else
+    tag=$(echo "$response" | grep -oE '"name"\s*:\s*"v[0-9]+\.[0-9]+\.[0-9]+"' \
+      | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' \
+      | sort -V \
+      | tail -1)
+  fi
+
+  [[ -n "$tag" ]] && echo "$tag" || return 1
+}
+
+# Fetch latest N-alpine tag for postgres matching the current major version
+fetch_latest_pg_tag() {
+  local repo="$1" current_tag="$2"
+  local major="${current_tag%%-*}"  # e.g. "18" from "18-alpine"
+  local url="https://hub.docker.com/v2/repositories/library/${repo}/tags/?page_size=100&ordering=last_updated&name=${major}"
+  local response
+  response=$(curl -sf --connect-timeout 5 --max-time 10 "$url" 2>/dev/null) || return 1
+
+  local tag=""
+  if command -v jq &>/dev/null; then
+    tag=$(echo "$response" | jq -r '.results[].name' 2>/dev/null \
+      | grep -E "^${major}(\.[0-9]+)?-alpine$" \
+      | sort -V \
+      | tail -1)
+  else
+    tag=$(echo "$response" | grep -oE "\"name\"\\s*:\\s*\"${major}(\\.[0-9]+)?-alpine\"" \
+      | grep -oE "${major}[0-9.]*-alpine" \
+      | sort -V \
+      | tail -1)
+  fi
+
+  [[ -n "$tag" ]] && echo "$tag" || return 1
+}
+
+# Check for updates to both images and prompt the user
+check_image_updates() {
+  local livesync_repo="${LIVESYNC_REPO:-$DEFAULT_LIVESYNC_REPO}"
+  local livesync_tag="${LIVESYNC_TAG:-$DEFAULT_LIVESYNC_TAG}"
+  local pg_repo="${PG_REPO:-$DEFAULT_PG_REPO}"
+  local pg_tag="${PG_TAG:-$DEFAULT_PG_TAG}"
+
+  if ! command -v curl &>/dev/null; then
+    warn "curl not found — skipping Docker image version check"
+    return 0
+  fi
+
+  info "Checking for Docker image updates..."
+
+  local has_update=false
+
+  # Check live-sync image
+  local latest_ls_tag
+  if latest_ls_tag=$(fetch_latest_tag "$livesync_repo"); then
+    local cmp=0
+    semver_compare "$livesync_tag" "$latest_ls_tag" && cmp=0 || cmp=$?
+    if [[ $cmp -eq 2 ]]; then
+      echo ""
+      warn "A newer live-sync image is available!"
+      echo -e "  Current: ${YELLOW}${livesync_repo}:${livesync_tag}${NC}"
+      echo -e "  Latest:  ${GREEN}${livesync_repo}:${latest_ls_tag}${NC}"
+      has_update=true
+    else
+      ok "live-sync image is up to date (${livesync_tag})"
+    fi
+  else
+    warn "Could not fetch latest live-sync tag from Docker Hub — continuing with default"
+  fi
+
+  # Check postgres image
+  local latest_pg_tag
+  if latest_pg_tag=$(fetch_latest_pg_tag "$pg_repo" "$pg_tag"); then
+    if [[ "$latest_pg_tag" != "$pg_tag" ]]; then
+      echo ""
+      warn "A newer Postgres image is available!"
+      echo -e "  Current: ${YELLOW}${pg_repo}:${pg_tag}${NC}"
+      echo -e "  Latest:  ${GREEN}${pg_repo}:${latest_pg_tag}${NC}"
+      has_update=true
+    else
+      ok "Postgres image is up to date (${pg_tag})"
+    fi
+  else
+    warn "Could not fetch latest Postgres tag from Docker Hub — continuing with default"
+  fi
+
+  # Prompt to upgrade if updates are available and terminal is interactive
+  if [[ "$has_update" == "true" ]]; then
+    echo ""
+    if [[ -t 0 ]]; then
+      local answer
+      read -rp "$(echo -e "${CYAN}[INFO]${NC}  Use latest image versions? [Y/n] ")" answer
+      case "${answer:-Y}" in
+        [Yy]|[Yy][Ee][Ss]|"")
+          if [[ -n "${latest_ls_tag:-}" ]]; then
+            local upgrade_cmp=0
+            semver_compare "$livesync_tag" "$latest_ls_tag" && upgrade_cmp=0 || upgrade_cmp=$?
+            if [[ $upgrade_cmp -eq 2 ]]; then
+              LIVESYNC_TAG="$latest_ls_tag"
+              LIVESYNC_IMAGE="${livesync_repo}:${latest_ls_tag}"
+              ok "Upgraded live-sync to ${latest_ls_tag}"
+            fi
+          fi
+          if [[ -n "${latest_pg_tag:-}" && "$latest_pg_tag" != "$pg_tag" ]]; then
+            PG_TAG="$latest_pg_tag"
+            PG_IMAGE="${pg_repo}:${latest_pg_tag}"
+            ok "Upgraded Postgres to ${latest_pg_tag}"
+          fi
+          ;;
+        *)
+          info "Keeping current versions"
+          ;;
+      esac
+    else
+      info "Non-interactive terminal detected — keeping current versions"
+    fi
+  fi
+
+  return 0
+}
+
+usage() {
+  cat <<'HELPTEXT'
+livesync.sh — Automated setup for TimescaleDB Live-Sync
+
+USAGE
+  ./livesync.sh [--log-file <path>] <command> [options]
+
+  --log-file must be specified BEFORE the command name.
+
+COMMANDS
+  setup               Full setup: prerequisites, GUC config, publication,
+                      schema dump/restore, and container start.
+  start               Start the livesync container (requires prior setup).
+  stop                Stop the livesync container.
+  logs                Tail livesync container logs.
+  status              Show container status and replication info.
+  check               Verify and install prerequisites (Docker, psql, pg_dump, curl).
+  check-connectivity  Test connectivity to SOURCE and TARGET databases.
+  verify              Compare row counts (and checksums) between SOURCE and TARGET.
+  update-check        Check Docker Hub for newer image versions.
+
+GLOBAL OPTIONS (must appear before the command)
+  --log-file <path>         Log all output to file (Apache timestamps, no colors)
+
+SETUP OPTIONS
+  --source <conn>           SOURCE Postgres connection string (required)
+  --target <conn>           TARGET Postgres connection string (required)
+  --schema <name>           Schema to replicate (required, can be repeated)
+  --publication <name>      Publication name (default: tiger_livesync_pub)
+  --subscription <name>     Subscription name (default: tiger_livesync_sub)
+  --livesync-image <image>  Live-sync Docker image (default: timescale/live-sync:v0.13.0)
+  --pg-image <image>        Postgres helper image (default: postgres:18-alpine)
+  --env-file <path>         Path to .env file (default: ~/.live-sync.env)
+  --skip-guc-config         Skip SOURCE GUC configuration (if already done)
+  --skip-publication        Skip publication creation (if already exists)
+  --skip-schema-sync        Skip schema dump/restore (if already done)
+  --skip-update-check       Skip Docker image version check
+  --dry-run                 Validate everything without making changes
+
+VERIFY OPTIONS
+  --env-file <path>           Path to .env file (default: ~/.live-sync.env)
+  --checksum                  Enable per-table md5 checksum comparison
+  --checksum-max-rows <n>     Skip checksum for tables with more than n rows
+                              (default: 1000000)
+
+START OPTIONS
+  --env-file <path>         Path to .env file (default: ~/.live-sync.env)
+
+LOGS OPTIONS
+  --follow                  Follow log output (default: tail last 200 lines)
+  --errors                  Filter for error messages only
+
+EXAMPLES
+  ./livesync.sh setup \
+    --source "postgres://postgres:123@20.25.0.137:5432/fleet_service?sslmode=require" \
+    --target "postgres://tsdbadmin:pass@host:38529/tsdb?sslmode=require" \
+    --schema public --schema analytics
+
+  ./livesync.sh start
+  ./livesync.sh logs --follow --errors
+  ./livesync.sh stop
+HELPTEXT
+  exit 0
+}
+
+# ─── Prerequisite checks & auto-install ────────────────────────────────────
+check_command() {
+  if command -v "$1" &>/dev/null; then
+    ok "$1 found: $(command -v "$1")"
+    return 0
+  else
+    err "$1 is NOT installed"
+    return 1
+  fi
+}
+
+# Detect the system package manager
+detect_pkg_manager() {
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    if command -v brew &>/dev/null; then
+      echo "brew"
+    else
+      echo "none"
+    fi
+  elif command -v apt-get &>/dev/null; then
+    echo "apt"
+  elif command -v dnf &>/dev/null; then
+    echo "dnf"
+  elif command -v yum &>/dev/null; then
+    echo "yum"
+  else
+    echo "none"
+  fi
+}
+
+# Install a prerequisite using the detected package manager
+install_prereq() {
+  local tool="$1" pkg_mgr="$2"
+
+  case "${tool}:${pkg_mgr}" in
+    docker:brew)
+      info "Installing Docker via brew..."
+      brew install --cask docker
+      warn "Docker Desktop installed — please open it from Applications to start the daemon"
+      ;;
+    docker:apt)
+      info "Installing Docker via apt..."
+      sudo apt-get update -qq && sudo apt-get install -y -qq docker.io
+      sudo systemctl start docker
+      sudo systemctl enable docker
+      ;;
+    docker:dnf)
+      info "Installing Docker via dnf..."
+      sudo dnf install -y docker
+      sudo systemctl start docker
+      sudo systemctl enable docker
+      ;;
+    docker:yum)
+      info "Installing Docker via yum..."
+      sudo yum install -y docker
+      sudo systemctl start docker
+      sudo systemctl enable docker
+      ;;
+    psql:brew|pg_dump:brew)
+      info "Installing PostgreSQL client tools via brew..."
+      brew install libpq
+      brew link --force libpq
+      ;;
+    psql:apt|pg_dump:apt)
+      info "Installing PostgreSQL client tools via apt..."
+      sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client
+      ;;
+    psql:dnf|pg_dump:dnf)
+      info "Installing PostgreSQL client tools via dnf..."
+      sudo dnf install -y postgresql
+      ;;
+    psql:yum|pg_dump:yum)
+      info "Installing PostgreSQL client tools via yum..."
+      sudo yum install -y postgresql
+      ;;
+    curl:brew)
+      info "Installing curl via brew..."
+      brew install curl
+      ;;
+    curl:apt)
+      info "Installing curl via apt..."
+      sudo apt-get update -qq && sudo apt-get install -y -qq curl
+      ;;
+    curl:dnf)
+      info "Installing curl via dnf..."
+      sudo dnf install -y curl
+      ;;
+    curl:yum)
+      info "Installing curl via yum..."
+      sudo yum install -y curl
+      ;;
+    *:none)
+      err "No supported package manager found. Please install '${tool}' manually."
+      return 1
+      ;;
+  esac
+}
+
+check_prerequisites() {
+  local auto_install="${1:-false}"
+
+  info "Checking prerequisites..."
+  local missing=()
+
+  # Docker
+  if check_command docker; then
+    if docker info &>/dev/null; then
+      ok "Docker daemon is running"
+    else
+      err "Docker is installed but the daemon is not running or current user lacks permissions"
+      missing+=("docker-daemon")
+    fi
+  else
+    missing+=("docker")
+  fi
+
+  # psql
+  check_command psql || missing+=("psql")
+
+  # pg_dump
+  check_command pg_dump || missing+=("pg_dump")
+
+  # curl (optional — needed for version checks)
+  if ! command -v curl &>/dev/null; then
+    warn "curl not found — Docker image version checks will be skipped"
+    missing+=("curl")
+  fi
+
+  # Nothing missing — we're done
+  if [[ ${#missing[@]} -eq 0 ]]; then
+    ok "All prerequisites satisfied"
+    return 0
+  fi
+
+  # Docker daemon is a special case — can't auto-install, just needs starting
+  local has_daemon_issue=false
+  local installable=()
+  for m in "${missing[@]}"; do
+    if [[ "$m" == "docker-daemon" ]]; then
+      has_daemon_issue=true
+    else
+      installable+=("$m")
+    fi
+  done
+
+  if [[ "$has_daemon_issue" == "true" && ${#installable[@]} -eq 0 ]]; then
+    echo ""
+    err "Docker daemon is not running. Please start it before continuing."
+    echo "  macOS:  open -a Docker"
+    echo "  Linux:  sudo systemctl start docker"
+    echo ""
+    return 1
+  fi
+
+  # If auto-install is not requested, just report and exit
+  if [[ "$auto_install" == "false" ]]; then
+    echo ""
+    err "Missing prerequisites. Please install the missing tools before continuing."
+    echo ""
+    echo "  Docker:   https://docs.docker.com/engine/install/"
+    echo "  psql:     apt install postgresql-client  OR  brew install libpq"
+    echo "  pg_dump:  (usually included with postgresql-client)"
+    echo "  curl:     apt install curl  OR  brew install curl"
+    echo ""
+    return 1
+  fi
+
+  # Auto-install flow
+  echo ""
+  local pkg_mgr
+  pkg_mgr=$(detect_pkg_manager)
+
+  if [[ "$pkg_mgr" == "none" ]]; then
+    err "No supported package manager found (brew, apt, dnf, yum)."
+    err "Please install the missing tools manually: ${installable[*]}"
+    return 1
+  fi
+
+  local missing_display
+  missing_display=$(IFS=','; echo "${installable[*]}")
+  missing_display="${missing_display//,/, }"
+
+  info "Missing tools: ${missing_display}"
+  info "Package manager detected: ${pkg_mgr}"
+  echo ""
+
+  if [[ -t 0 ]]; then
+    local answer
+    read -rp "$(echo -e "${CYAN}[INFO]${NC}  Install missing prerequisites? [Y/n] ")" answer
+    case "${answer:-Y}" in
+      [Yy]|[Yy][Ee][Ss]|"")
+        ;;
+      *)
+        info "Skipping auto-install"
+        return 1
+        ;;
+    esac
+  else
+    info "Non-interactive terminal — attempting auto-install"
+  fi
+
+  # Track which tools we've already covered (psql and pg_dump come from the same package)
+  local pg_installed=false
+
+  for tool in "${installable[@]}"; do
+    # psql and pg_dump come from the same package — only install once
+    if [[ "$tool" == "psql" || "$tool" == "pg_dump" ]]; then
+      if [[ "$pg_installed" == "true" ]]; then
+        continue
+      fi
+      pg_installed=true
+    fi
+
+    if install_prereq "$tool" "$pkg_mgr"; then
+      ok "${tool} installed successfully"
+    else
+      err "Failed to install ${tool}"
+      return 1
+    fi
+  done
+
+  echo ""
+  info "Re-checking prerequisites after install..."
+
+  # Re-verify everything
+  local still_failed=0
+
+  if command -v docker &>/dev/null; then
+    ok "docker found: $(command -v docker)"
+    if docker info &>/dev/null; then
+      ok "Docker daemon is running"
+    else
+      warn "Docker installed but daemon is not running yet"
+      echo "  macOS:  open -a Docker"
+      echo "  Linux:  sudo systemctl start docker"
+      still_failed=1
+    fi
+  else
+    err "docker still not found"
+    still_failed=1
+  fi
+
+  command -v psql &>/dev/null && ok "psql found: $(command -v psql)" || { err "psql still not found"; still_failed=1; }
+  command -v pg_dump &>/dev/null && ok "pg_dump found: $(command -v pg_dump)" || { err "pg_dump still not found"; still_failed=1; }
+  command -v curl &>/dev/null && ok "curl found: $(command -v curl)" || warn "curl still not found — version checks will be skipped"
+
+  if [[ "$still_failed" -ne 0 ]]; then
+    err "Some prerequisites are still missing after install"
+    return 1
+  fi
+
+  ok "All prerequisites satisfied"
+  return 0
+}
+
+# ─── Connectivity tests ─────────────────────────────────────────────────────
+test_connectivity() {
+  local label="$1" connstr="$2" pg_image="$3"
+
+  info "Testing connectivity to ${label}..."
+  local result
+  if result=$(docker run --rm --network host "$pg_image" \
+    psql "$connstr" -c "SELECT current_database(), now();" 2>&1); then
+    ok "${label} is reachable"
+    echo "$result" | head -5
+  else
+    err "Cannot connect to ${label}"
+    echo "$result" >&2
+    return 1
+  fi
+}
+
+# ─── GUC configuration ──────────────────────────────────────────────────────
+configure_source_gucs() {
+  local source="$1"
+
+  info "Configuring SOURCE database GUCs for logical replication..."
+
+  psql "$source" <<'SQL'
+ALTER SYSTEM SET wal_level = 'logical';
+ALTER SYSTEM SET max_wal_senders = 10;
+ALTER SYSTEM SET wal_sender_timeout = 0;
+ALTER SYSTEM SET max_replication_slots = 10;
+SQL
+
+  warn "GUC changes applied. A PostgreSQL restart is required for wal_level to take effect."
+  warn "If SOURCE is a managed service, the restart may happen automatically."
+  warn "If SOURCE is self-managed, run: systemctl restart postgresql"
+  echo ""
+  read -rp "Press ENTER after PostgreSQL has been restarted (or Ctrl+C to abort)..."
+
+  info "Verifying GUC values..."
+  psql "$source" -c "SHOW wal_level;"
+  psql "$source" -c "SHOW max_wal_senders;"
+  psql "$source" -c "SHOW max_replication_slots;"
+  psql "$source" -c "SHOW wal_sender_timeout;"
+
+  ok "SOURCE GUCs configured"
+}
+
+# ─── Publication ─────────────────────────────────────────────────────────────
+# create_publication SOURCE PUB_NAME SCHEMA1 [SCHEMA2 ...]
+create_publication() {
+  local source="$1" pub_name="$2"
+  shift 2
+  local schemas=("$@")
+
+  # Build comma-separated schema list for SQL
+  local schema_list
+  schema_list=$(IFS=','; echo "${schemas[*]}")
+  schema_list="${schema_list//,/, }"
+
+  info "Creating publication '${pub_name}' for schema(s) '${schema_list}' on SOURCE..."
+
+  psql "$source" -c "CREATE PUBLICATION ${pub_name} FOR TABLES IN SCHEMA ${schema_list};"
+
+  info "Validating publication..."
+  psql "$source" -c "\\dRp+ ${pub_name}"
+
+  ok "Publication '${pub_name}' created"
+}
+
+# ─── Schema dump & restore ───────────────────────────────────────────────────
+# sync_schema SOURCE TARGET SCHEMA1 [SCHEMA2 ...]
+sync_schema() {
+  local source="$1" target="$2"
+  shift 2
+  local schemas=("$@")
+
+  mkdir -p "$DUMP_DIR"
+
+  # Build --schema=X flags for pg_dump
+  local schema_flags=()
+  for s in "${schemas[@]}"; do
+    schema_flags+=("--schema=${s}")
+  done
+
+  local schema_list
+  schema_list=$(IFS=','; echo "${schemas[*]}")
+  schema_list="${schema_list//,/, }"
+  local dump_file="${DUMP_DIR}/schemas.sql"
+
+  info "Dumping schema(s) '${schema_list}' from SOURCE (schema-only, no data)..."
+
+  pg_dump "$source" \
+    --no-privileges \
+    --no-owner \
+    --no-publications \
+    --no-subscriptions \
+    --no-table-access-method \
+    --no-tablespaces \
+    --schema-only \
+    "${schema_flags[@]}" \
+    --file="$dump_file"
+
+  ok "Schema(s) dumped to ${dump_file}"
+
+  info "Restoring schema(s) to TARGET..."
+  # Use ON_ERROR_STOP=0 because some warnings (circular FK, hypertables) are harmless
+  psql "$target" -v ON_ERROR_STOP=0 -f "$dump_file"
+
+  ok "Schema(s) restored to TARGET"
+}
+
+# ─── Write .env file ────────────────────────────────────────────────────────
+write_env_file() {
+  local env_file="$1"
+
+  info "Writing environment file to ${env_file}..."
+
+  # Join SCHEMAS array into comma-separated string
+  local schemas_csv
+  schemas_csv=$(IFS=','; echo "${SCHEMAS[*]}")
+
+  cat > "$env_file" <<EOF
+SOURCE=${SOURCE}
+TARGET=${TARGET}
+SCHEMAS=${schemas_csv}
+LIVESYNC_IMAGE=${LIVESYNC_IMAGE}
+PG_IMAGE=${PG_IMAGE}
+PUBLICATION=${PUBLICATION}
+SUBSCRIPTION=${SUBSCRIPTION}
+LIVESYNC_REPO=${LIVESYNC_REPO:-$DEFAULT_LIVESYNC_REPO}
+LIVESYNC_TAG=${LIVESYNC_TAG:-$DEFAULT_LIVESYNC_TAG}
+PG_REPO=${PG_REPO:-$DEFAULT_PG_REPO}
+PG_TAG=${PG_TAG:-$DEFAULT_PG_TAG}
+EOF
+
+  chmod 600 "$env_file"
+  ok "Environment file written (permissions: 600)"
+}
+
+# ─── Load .env file ─────────────────────────────────────────────────────────
+load_env_file() {
+  local env_file="$1"
+
+  if [[ ! -f "$env_file" ]]; then
+    die "Environment file not found: ${env_file}. Run 'setup' first."
+  fi
+
+  set -a
+  # shellcheck disable=SC1090
+  . "$env_file"
+  set +a
+
+  # Convert comma-separated SCHEMAS string back into a bash array
+  if [[ -n "${SCHEMAS:-}" ]]; then
+    IFS=',' read -ra SCHEMAS <<< "$SCHEMAS"
+  fi
+
+  ok "Loaded environment from ${env_file}"
+}
+
+# ─── Container operations ───────────────────────────────────────────────────
+pull_images() {
+  local livesync_image="$1" pg_image="$2"
+
+  info "Pulling Postgres helper image: ${pg_image}..."
+  docker pull "$pg_image"
+
+  info "Pulling Live-Sync image: ${livesync_image}..."
+  docker pull "$livesync_image"
+
+  ok "All images pulled"
+}
+
+start_container() {
+  local livesync_image="$1" publication="$2" subscription="$3" source="$4" target="$5"
+
+  # Stop existing container if running
+  if docker ps -q -f "name=${CONTAINER_NAME}" | grep -q .; then
+    warn "Container '${CONTAINER_NAME}' is already running. Stopping it first..."
+    docker stop "$CONTAINER_NAME" 2>/dev/null || true
+    sleep 2
+  fi
+
+  info "Starting livesync container..."
+
+  docker run -d --rm \
+    --name "$CONTAINER_NAME" \
+    --network host \
+    "$livesync_image" run \
+    --publication "$publication" \
+    --subscription "$subscription" \
+    --source "$source" \
+    --target "$target"
+
+  sleep 3
+
+  if docker ps -q -f "name=${CONTAINER_NAME}" | grep -q .; then
+    ok "Container '${CONTAINER_NAME}' is running"
+    docker logs --tail 20 "$CONTAINER_NAME"
+  else
+    err "Container failed to start. Check logs:"
+    docker logs "$CONTAINER_NAME" 2>&1 || true
+    return 1
+  fi
+}
+
+stop_container() {
+  if docker ps -q -f "name=${CONTAINER_NAME}" | grep -q .; then
+    info "Stopping container '${CONTAINER_NAME}'..."
+    docker stop "$CONTAINER_NAME"
+    ok "Container stopped"
+  else
+    warn "Container '${CONTAINER_NAME}' is not running"
+  fi
+}
+
+show_logs() {
+  local follow="${1:-false}"
+  local errors="${2:-false}"
+
+  if ! docker ps -q -f "name=${CONTAINER_NAME}" | grep -q .; then
+    die "Container '${CONTAINER_NAME}' is not running"
+  fi
+
+  if [[ "$follow" == "true" && "$errors" == "true" ]]; then
+    docker logs -f "$CONTAINER_NAME" 2>&1 | grep -i --line-buffered "erro"
+  elif [[ "$follow" == "true" ]]; then
+    docker logs -f --tail 200 "$CONTAINER_NAME"
+  elif [[ "$errors" == "true" ]]; then
+    docker logs "$CONTAINER_NAME" 2>&1 | grep -i "erro"
+  else
+    docker logs --tail 200 "$CONTAINER_NAME"
+  fi
+}
+
+show_status() {
+  info "Container status:"
+  if docker ps -f "name=${CONTAINER_NAME}" --format "table {{.Names}}\t{{.Status}}\t{{.Image}}" | grep -q "$CONTAINER_NAME"; then
+    docker ps -f "name=${CONTAINER_NAME}" --format "table {{.Names}}\t{{.Status}}\t{{.Image}}"
+  else
+    warn "Container '${CONTAINER_NAME}' is not running"
+  fi
+}
+
+# ─── Command: setup ─────────────────────────────────────────────────────────
+cmd_setup() {
+  # Defaults
+  SOURCE=""
+  TARGET=""
+  SCHEMAS=()
+  PUBLICATION="$DEFAULT_PUBLICATION"
+  SUBSCRIPTION="$DEFAULT_SUBSCRIPTION"
+  LIVESYNC_IMAGE="$DEFAULT_LIVESYNC_IMAGE"
+  PG_IMAGE="$DEFAULT_PG_IMAGE"
+  ENV_FILE="$DEFAULT_ENV_FILE"
+  SKIP_GUC=false
+  SKIP_PUB=false
+  SKIP_SCHEMA=false
+  SKIP_UPDATE_CHECK=false
+  DRY_RUN=false
+  LIVESYNC_REPO="$DEFAULT_LIVESYNC_REPO"
+  LIVESYNC_TAG="$DEFAULT_LIVESYNC_TAG"
+  PG_REPO="$DEFAULT_PG_REPO"
+  PG_TAG="$DEFAULT_PG_TAG"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --source)           SOURCE="$2";          shift 2 ;;
+      --target)           TARGET="$2";          shift 2 ;;
+      --schema)           SCHEMAS+=("$2");       shift 2 ;;
+      --publication)      PUBLICATION="$2";     shift 2 ;;
+      --subscription)     SUBSCRIPTION="$2";    shift 2 ;;
+      --livesync-image)   LIVESYNC_IMAGE="$2";  shift 2 ;;
+      --pg-image)         PG_IMAGE="$2";        shift 2 ;;
+      --env-file)         ENV_FILE="$2";        shift 2 ;;
+      --skip-guc-config)  SKIP_GUC=true;        shift ;;
+      --skip-publication) SKIP_PUB=true;        shift ;;
+      --skip-schema-sync)   SKIP_SCHEMA=true;       shift ;;
+      --skip-update-check)  SKIP_UPDATE_CHECK=true;  shift ;;
+      --dry-run)            DRY_RUN=true;            shift ;;
+      -h|--help)            usage ;;
+      *)                    die "Unknown option: $1" ;;
+    esac
+  done
+
+  # Validate required parameters
+  [[ -z "$SOURCE" ]] && die "Missing required parameter: --source"
+  [[ -z "$TARGET" ]] && die "Missing required parameter: --target"
+  [[ ${#SCHEMAS[@]} -eq 0 ]] && die "Missing required parameter: --schema (at least one)"
+
+  local schemas_display
+  schemas_display=$(IFS=','; echo "${SCHEMAS[*]}")
+  schemas_display="${schemas_display//,/, }"
+
+  echo ""
+  if [[ "$DRY_RUN" == "true" ]]; then
+    info "=========================================="
+    info "  Live-Sync Setup (DRY RUN)"
+    info "=========================================="
+  else
+    info "=========================================="
+    info "  Live-Sync Setup"
+    info "=========================================="
+  fi
+  echo ""
+  info "SOURCE:          $(mask_uri "$SOURCE")"
+  info "TARGET:          $(mask_uri "$TARGET")"
+  info "SCHEMA(S):       ${schemas_display}"
+  info "PUBLICATION:     ${PUBLICATION}"
+  info "SUBSCRIPTION:    ${SUBSCRIPTION}"
+  info "LIVESYNC IMAGE:  ${LIVESYNC_IMAGE}"
+  info "ENV FILE:        ${ENV_FILE}"
+  if [[ "$DRY_RUN" == "true" ]]; then
+    info "MODE:            dry-run (no changes will be made)"
+  fi
+  echo ""
+
+  # Step 1: Prerequisites (auto-install if missing)
+  check_prerequisites "true" || exit 1
+  echo ""
+
+  # Step 1.5: Check for image updates
+  if [[ "$SKIP_UPDATE_CHECK" == "false" ]]; then
+    check_image_updates
+    echo ""
+  else
+    info "Skipping Docker image update check (--skip-update-check)"
+    echo ""
+  fi
+
+  # Step 2: Write .env file
+  if [[ "$DRY_RUN" == "true" ]]; then
+    info "[dry-run] Would write env file to ${ENV_FILE}"
+  else
+    write_env_file "$ENV_FILE"
+  fi
+  echo ""
+
+  # Step 3: Pull Docker images
+  pull_images "$LIVESYNC_IMAGE" "$PG_IMAGE"
+  echo ""
+
+  # Step 4: Test connectivity
+  test_connectivity "SOURCE" "$SOURCE" "$PG_IMAGE" || exit 1
+  echo ""
+  test_connectivity "TARGET" "$TARGET" "$PG_IMAGE" || exit 1
+  echo ""
+
+  # ── From here on, steps modify databases or start the container ──
+
+  # Step 5: Configure SOURCE GUCs
+  if [[ "$SKIP_GUC" == "true" ]]; then
+    info "Skipping GUC configuration (--skip-guc-config)"
+    echo ""
+  elif [[ "$DRY_RUN" == "true" ]]; then
+    info "[dry-run] Would configure SOURCE GUCs (wal_level=logical, max_wal_senders=10, etc.)"
+    echo ""
+  else
+    configure_source_gucs "$SOURCE"
+    echo ""
+  fi
+
+  # Step 6: Create publication
+  if [[ "$SKIP_PUB" == "true" ]]; then
+    info "Skipping publication creation (--skip-publication)"
+    echo ""
+  elif [[ "$DRY_RUN" == "true" ]]; then
+    info "[dry-run] Would create publication '${PUBLICATION}' for schema(s): ${schemas_display}"
+    echo ""
+  else
+    create_publication "$SOURCE" "$PUBLICATION" "${SCHEMAS[@]}"
+    echo ""
+  fi
+
+  # Step 7: Schema dump & restore
+  if [[ "$SKIP_SCHEMA" == "true" ]]; then
+    info "Skipping schema sync (--skip-schema-sync)"
+    echo ""
+  elif [[ "$DRY_RUN" == "true" ]]; then
+    info "[dry-run] Would dump schema(s) '${schemas_display}' from SOURCE and restore to TARGET"
+    echo ""
+  else
+    sync_schema "$SOURCE" "$TARGET" "${SCHEMAS[@]}"
+    echo ""
+  fi
+
+  # Step 8: Start container
+  if [[ "$DRY_RUN" == "true" ]]; then
+    info "[dry-run] Would start livesync container with image ${LIVESYNC_IMAGE}"
+    echo ""
+    ok "=========================================="
+    ok "  Dry run complete — all validations passed"
+    ok "=========================================="
+    echo ""
+    info "Run again without --dry-run to execute setup."
+  else
+    start_container "$LIVESYNC_IMAGE" "$PUBLICATION" "$SUBSCRIPTION" "$SOURCE" "$TARGET"
+    echo ""
+    ok "=========================================="
+    ok "  Live-Sync setup complete!"
+    ok "=========================================="
+    echo ""
+    info "Useful commands:"
+    echo "  ./livesync.sh logs --follow         # tail logs"
+    echo "  ./livesync.sh logs --follow --errors # tail error logs"
+    echo "  ./livesync.sh status                # check container status"
+    echo "  ./livesync.sh stop                  # stop livesync"
+    echo "  ./livesync.sh start                 # restart livesync"
+  fi
+}
+
+# ─── Command: start ──────────────────────────────────────────────────────────
+cmd_start() {
+  local env_file="$DEFAULT_ENV_FILE"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --env-file) env_file="$2"; shift 2 ;;
+      -h|--help)  usage ;;
+      *)          die "Unknown option: $1" ;;
+    esac
+  done
+
+  load_env_file "$env_file"
+  check_prerequisites || exit 1
+  start_container "$LIVESYNC_IMAGE" "$PUBLICATION" "$SUBSCRIPTION" "$SOURCE" "$TARGET"
+}
+
+# ─── Command: stop ───────────────────────────────────────────────────────────
+cmd_stop() {
+  stop_container
+}
+
+# ─── Command: logs ───────────────────────────────────────────────────────────
+cmd_logs() {
+  local follow="false"
+  local errors="false"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --follow|-f) follow="true"; shift ;;
+      --errors|-e) errors="true"; shift ;;
+      -h|--help)   usage ;;
+      *)           die "Unknown option: $1" ;;
+    esac
+  done
+
+  show_logs "$follow" "$errors"
+}
+
+# ─── Command: status ────────────────────────────────────────────────────────
+cmd_status() {
+  show_status
+}
+
+# ─── Command: check ─────────────────────────────────────────────────────────
+cmd_check() {
+  check_prerequisites "true"
+}
+
+# ─── Command: check-connectivity ──────────────────────────────────────────
+cmd_check_connectivity() {
+  local env_file="$DEFAULT_ENV_FILE"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --env-file) env_file="$2"; shift 2 ;;
+      -h|--help)  usage ;;
+      *)          die "Unknown option: $1" ;;
+    esac
+  done
+
+  load_env_file "$env_file"
+
+  echo ""
+  info "=========================================="
+  info "  Connectivity Check"
+  info "=========================================="
+  echo ""
+
+  local failed=0
+
+  test_connectivity "SOURCE" "$SOURCE" "$PG_IMAGE" || failed=1
+  echo ""
+  test_connectivity "TARGET" "$TARGET" "$PG_IMAGE" || failed=1
+  echo ""
+
+  if [[ "$failed" -eq 0 ]]; then
+    ok "Both SOURCE and TARGET are reachable"
+  else
+    err "One or more databases are unreachable"
+    return 1
+  fi
+}
+
+# ─── Data verification ─────────────────────────────────────────────────────
+# List all tables in the given schemas as schema.table, one per line
+list_tables() {
+  local connstr="$1"
+  shift
+  local schemas=("$@")
+
+  # Build SQL array literal: ARRAY['s1','s2']
+  local arr="ARRAY["
+  local first=true
+  for s in "${schemas[@]}"; do
+    if [[ "$first" == "true" ]]; then first=false; else arr+=","; fi
+    arr+="'${s}'"
+  done
+  arr+="]"
+
+  psql "$connstr" -tAX -c \
+    "SELECT schemaname || '.' || tablename FROM pg_tables WHERE schemaname = ANY(${arr}) ORDER BY schemaname, tablename;"
+}
+
+# Get row count for a single table
+get_row_count() {
+  local connstr="$1" table="$2"
+  psql "$connstr" -tAX -c "SELECT count(*) FROM ${table};"
+}
+
+# Compute a checksum for a table: hash each row, sort, then aggregate
+# This is order-independent so it works across source/target with different physical order
+get_table_checksum() {
+  local connstr="$1" table="$2"
+  psql "$connstr" -tAX -c \
+    "SELECT COALESCE(md5(string_agg(row_hash, '' ORDER BY row_hash)), 'empty') FROM (SELECT md5(t::text) AS row_hash FROM ${table} t) sub;"
+}
+
+# Format a number with thousand separators
+format_number() {
+  local n="$1"
+  # Use printf with locale if available, otherwise plain number
+  printf "%'d" "$n" 2>/dev/null || echo "$n"
+}
+
+# Verify data consistency between SOURCE and TARGET
+verify_data() {
+  local source="$1" target="$2" do_checksum="$3" checksum_max_rows="$4"
+  shift 4
+  local schemas=("$@")
+
+  local schemas_display
+  schemas_display=$(IFS=','; echo "${schemas[*]}")
+  schemas_display="${schemas_display//,/, }"
+
+  info "Listing tables in schema(s): ${schemas_display} ..."
+
+  local tables
+  tables=$(list_tables "$source" "${schemas[@]}")
+
+  if [[ -z "$tables" ]]; then
+    warn "No tables found in the specified schema(s) on SOURCE"
+    return 0
+  fi
+
+  local table_count
+  table_count=$(echo "$tables" | wc -l | tr -d ' ')
+  info "Found ${table_count} table(s) to verify"
+  echo ""
+
+  # Print header
+  if [[ "$do_checksum" == "true" ]]; then
+    printf "  %-45s %15s %15s %10s %s\n" "TABLE" "SOURCE" "TARGET" "DIFF" "CHECKSUM (md5)"
+    printf "  %-45s %15s %15s %10s %s\n" \
+      "─────────────────────────────────────────────" \
+      "───────────────" "───────────────" "──────────" "──────────────────────────────────"
+  else
+    printf "  %-45s %15s %15s %10s\n" "TABLE" "SOURCE" "TARGET" "DIFF"
+    printf "  %-45s %15s %15s %10s\n" \
+      "─────────────────────────────────────────────" \
+      "───────────────" "───────────────" "──────────"
+  fi
+
+  local mismatches=0
+  local checksum_mismatches=0
+  local total=0
+
+  while IFS= read -r table; do
+    [[ -z "$table" ]] && continue
+    total=$((total + 1))
+
+    local src_count tgt_count
+    src_count=$(get_row_count "$source" "$table" 2>/dev/null) || src_count="ERROR"
+    tgt_count=$(get_row_count "$target" "$table" 2>/dev/null) || tgt_count="ERROR"
+
+    local diff_str=""
+    local count_status=""
+    if [[ "$src_count" == "ERROR" || "$tgt_count" == "ERROR" ]]; then
+      diff_str="ERR"
+      count_status="err"
+      mismatches=$((mismatches + 1))
+    else
+      local diff=$((tgt_count - src_count))
+      if [[ $diff -eq 0 ]]; then
+        diff_str="0"
+        count_status="ok"
+      elif [[ $diff -gt 0 ]]; then
+        diff_str="+${diff}"
+        count_status="mismatch"
+        mismatches=$((mismatches + 1))
+      else
+        diff_str="${diff}"
+        count_status="mismatch"
+        mismatches=$((mismatches + 1))
+      fi
+    fi
+
+    # Checksum (if enabled and table is small enough)
+    local cksum_str=""
+    if [[ "$do_checksum" == "true" ]]; then
+      if [[ "$src_count" == "ERROR" || "$tgt_count" == "ERROR" ]]; then
+        cksum_str="SKIP"
+      elif [[ $src_count -gt $checksum_max_rows ]]; then
+        cksum_str="SKIP (>${checksum_max_rows} rows)"
+      elif [[ $src_count -eq 0 ]]; then
+        cksum_str="empty"
+      else
+        local src_cksum tgt_cksum
+        src_cksum=$(get_table_checksum "$source" "$table" 2>/dev/null) || src_cksum="ERROR"
+        tgt_cksum=$(get_table_checksum "$target" "$table" 2>/dev/null) || tgt_cksum="ERROR"
+
+        if [[ "$src_cksum" == "ERROR" || "$tgt_cksum" == "ERROR" ]]; then
+          cksum_str="ERROR"
+          checksum_mismatches=$((checksum_mismatches + 1))
+        elif [[ "$src_cksum" == "$tgt_cksum" ]]; then
+          cksum_str="${src_cksum}"
+        else
+          cksum_str="SRC:${src_cksum} TGT:${tgt_cksum}"
+          checksum_mismatches=$((checksum_mismatches + 1))
+        fi
+      fi
+    fi
+
+    # Format output — pad plain text first, then wrap with color
+    local src_fmt tgt_fmt
+    src_fmt=$(format_number "$src_count")
+    tgt_fmt=$(format_number "$tgt_count")
+
+    # Right-pad diff_str to 10 chars, then wrap with color
+    local diff_padded diff_colored
+    diff_padded=$(printf "%10s" "$diff_str")
+    if [[ "$count_status" == "ok" ]]; then
+      diff_colored="${GREEN}${diff_padded}${NC}"
+    else
+      diff_colored="${RED}${diff_padded}${NC}"
+    fi
+
+    if [[ "$do_checksum" == "true" ]]; then
+      # Left-pad cksum_str, then wrap with color
+      local cksum_colored
+      case "$cksum_str" in
+        SRC:*)  cksum_colored="${RED}${cksum_str}${NC}" ;;
+        ERROR)  cksum_colored="${RED}${cksum_str}${NC}" ;;
+        SKIP*)  cksum_colored="${YELLOW}${cksum_str}${NC}" ;;
+        empty)  cksum_colored="${YELLOW}${cksum_str}${NC}" ;;
+        *)      cksum_colored="${GREEN}${cksum_str}${NC}" ;;
+      esac
+      printf "  %-45s %15s %15s %b %b\n" "$table" "$src_fmt" "$tgt_fmt" "$diff_colored" "$cksum_colored"
+    else
+      printf "  %-45s %15s %15s %b\n" "$table" "$src_fmt" "$tgt_fmt" "$diff_colored"
+    fi
+
+  done <<< "$tables"
+
+  # Summary
+  echo ""
+  local total_issues=$((mismatches + checksum_mismatches))
+  if [[ $total_issues -eq 0 ]]; then
+    ok "All ${total} table(s) verified — data is consistent"
+    return 0
+  else
+    err "${mismatches} row count mismatch(es), ${checksum_mismatches} checksum mismatch(es) out of ${total} table(s)"
+    return 1
+  fi
+}
+
+# ─── Command: verify ──────────────────────────────────────────────────────
+cmd_verify() {
+  local env_file="$DEFAULT_ENV_FILE"
+  local do_checksum=false
+  local checksum_max_rows=1000000
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --env-file)           env_file="$2";          shift 2 ;;
+      --checksum)           do_checksum=true;        shift ;;
+      --checksum-max-rows)  checksum_max_rows="$2";  shift 2 ;;
+      -h|--help)            usage ;;
+      *)                    die "Unknown option: $1" ;;
+    esac
+  done
+
+  load_env_file "$env_file"
+
+  echo ""
+  info "=========================================="
+  info "  Live-Sync Data Verification"
+  info "=========================================="
+  echo ""
+  info "SOURCE: $(mask_uri "$SOURCE")"
+  info "TARGET: $(mask_uri "$TARGET")"
+  if [[ "$do_checksum" == "true" ]]; then
+    info "Checksum: enabled (max ${checksum_max_rows} rows per table)"
+  else
+    info "Checksum: disabled (use --checksum to enable)"
+  fi
+  echo ""
+
+  verify_data "$SOURCE" "$TARGET" "$do_checksum" "$checksum_max_rows" "${SCHEMAS[@]}"
+}
+
+# ─── Command: update-check ─────────────────────────────────────────────────
+cmd_update_check() {
+  local env_file="$DEFAULT_ENV_FILE"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --env-file) env_file="$2"; shift 2 ;;
+      -h|--help)  usage ;;
+      *)          die "Unknown option: $1" ;;
+    esac
+  done
+
+  # Load saved repo/tag values if env file exists, otherwise use defaults
+  if [[ -f "$env_file" ]]; then
+    load_env_file "$env_file"
+  else
+    LIVESYNC_REPO="$DEFAULT_LIVESYNC_REPO"
+    LIVESYNC_TAG="$DEFAULT_LIVESYNC_TAG"
+    PG_REPO="$DEFAULT_PG_REPO"
+    PG_TAG="$DEFAULT_PG_TAG"
+  fi
+
+  check_image_updates
+}
+
+# ─── Main ────────────────────────────────────────────────────────────────────
+main() {
+  # Parse global options before the subcommand
+  local log_file="$DEFAULT_LOG_FILE"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --log-file)
+        log_file="$2"; shift 2 ;;
+      -*)
+        # If it looks like --help, handle it; otherwise let subcommand parse it
+        if [[ "$1" == "-h" || "$1" == "--help" || "$1" == "help" ]]; then
+          usage
+        fi
+        break
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+
+  if [[ $# -eq 0 ]]; then
+    usage
+  fi
+
+  # Activate logging if a log file was specified
+  if [[ -n "$log_file" ]]; then
+    setup_logging "$log_file"
+    info "Logging to ${log_file}"
+  fi
+
+  local command="$1"
+  shift
+
+  case "$command" in
+    setup)   cmd_setup "$@" ;;
+    start)   cmd_start "$@" ;;
+    stop)    cmd_stop "$@" ;;
+    logs)    cmd_logs "$@" ;;
+    status)  cmd_status "$@" ;;
+    check)               cmd_check "$@" ;;
+    check-connectivity)  cmd_check_connectivity "$@" ;;
+    verify)              cmd_verify "$@" ;;
+    update-check)   cmd_update_check "$@" ;;
+    -h|--help|help) usage ;;
+    *)       die "Unknown command: ${command}. Run './livesync.sh --help' for usage." ;;
+  esac
+}
+
+main "$@"
