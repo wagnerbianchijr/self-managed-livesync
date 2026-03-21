@@ -57,7 +57,7 @@ This single-file Bash script handles the full lifecycle: prerequisite installati
 
 ```
 ┌──────────────────┐                          ┌──────────────────┐
-│                  │    Logical Replication    │                  │
+│                  │    Logical Replication   │                  │
 │  SOURCE          │ ──────────────────────►  │  TARGET          │
 │  (PostgreSQL)    │                          │  (TimescaleDB)   │
 │                  │                          │                  │
