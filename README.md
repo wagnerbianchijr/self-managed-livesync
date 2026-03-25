@@ -22,6 +22,7 @@ This single-file Bash script handles the full lifecycle: prerequisite installati
   - [check-connectivity](#check-connectivity)
   - [verify](#verify)
   - [reconcile](#reconcile)
+  - [cleanup](#cleanup)
   - [update-check](#update-check)
 - [Global Options](#global-options)
 - [Setup Flow](#setup-flow)
@@ -48,8 +49,9 @@ This single-file Bash script handles the full lifecycle: prerequisite installati
 4. Creates a publication on SOURCE for the specified schema(s)
 5. Dumps the schema from SOURCE and restores it on TARGET
 6. Starts the live-sync container to replicate data
-7. Provides tools to verify data consistency after replication
-8. Reconciles data mismatches by re-syncing affected tables
+7. Waits for initial sync and automatically verifies data consistency
+8. Reconciles data mismatches by surgically re-syncing only affected tables
+9. Cleans up everything (container, state, schemas, publication) for a fresh start
 
 ---
 
@@ -107,7 +109,7 @@ The following tools are required. The `check` command will detect missing tools 
   --schema public \
   --dry-run
 
-# 3. Run the full setup
+# 3. Run the full setup (auto-verifies when sync completes)
 ./livesync.sh setup \
   --source "postgres://user:pass@source-host:5432/mydb?sslmode=require" \
   --target "postgres://user:pass@target-host:5432/tsdb?sslmode=require" \
@@ -116,11 +118,14 @@ The following tools are required. The `check` command will detect missing tools 
 # 4. Monitor replication
 ./livesync.sh logs --follow
 
-# 5. Verify data consistency
+# 5. Verify data consistency (with checksums)
 ./livesync.sh verify --checksum
 
 # 6. Fix mismatches (if any)
-./livesync.sh reconcile
+./livesync.sh reconcile --table public.orders --yes
+
+# 7. Tear down everything to start fresh
+./livesync.sh cleanup --yes
 ```
 
 ---
@@ -156,6 +161,7 @@ Full setup: prerequisites check, GUC configuration, publication creation, schema
 | `--skip-publication` | | Skip publication creation |
 | `--skip-schema-sync` | | Skip schema dump/restore |
 | `--skip-update-check` | | Skip Docker image version check |
+| `--skip-verify` | | Skip automatic data verification after sync |
 | `--dry-run` | | Validate everything without making changes |
 
 **Example with all skip flags (re-running after partial setup):**
@@ -355,7 +361,7 @@ Tables exceeding `--checksum-max-rows` are skipped to avoid long-running queries
 
 ### reconcile
 
-Fix data mismatches between SOURCE and TARGET by dropping the subscription, truncating affected tables, and restarting livesync for a clean re-sync.
+Fix data mismatches between SOURCE and TARGET by surgically re-syncing only the affected tables. Other tables continue streaming normally without interruption.
 
 ```bash
 ./livesync.sh reconcile [options]
@@ -378,13 +384,12 @@ Fix data mismatches between SOURCE and TARGET by dropping the subscription, trun
 
 1. **Detect mismatches** — runs `verify` to find tables with row count or checksum differences (or uses `--table`/`--all` to skip this step)
 2. **Stop the livesync container** — pauses replication (the replication slot on SOURCE keeps tracking WAL changes)
-3. **Drop the subscription** on TARGET — removes the stale replication state
+3. **Clean livesync internal state** — deletes only the affected table rows from `_ts_live_sync.subscription_rel` on TARGET. For hypertables, all associated chunk rows are also removed (matched via `parent_rrelid`)
 4. **Truncate mismatched tables** on TARGET — clears the inconsistent data
-5. **Restart the livesync container** — recreates the subscription with `copy_data=true`, which triggers PostgreSQL's built-in initial table sync for all tables, then seamlessly transitions to streaming replication
+5. **Restart the livesync container** — reconnects to the existing replication slot at its current LSN, detects the missing state for the cleaned tables, and re-copies only those tables
+6. **Wait and verify** — polls sync progress and runs automatic data verification once complete
 
-This approach avoids duplicate key errors that would occur if the subscription simply resumed and replayed WAL transactions over already-copied data.
-
-> **Trade-off:** Dropping and recreating the subscription re-syncs **all** tables, not just the mismatched ones. This guarantees correctness at the cost of re-copying tables that were already consistent.
+This surgical approach avoids re-syncing tables that are already consistent. The replication slot is preserved, so livesync resumes streaming for untouched tables without any data loss.
 
 **Examples:**
 
@@ -396,7 +401,7 @@ This approach avoids duplicate key errors that would occur if the subscription s
 ./livesync.sh reconcile --checksum
 
 # Reconcile a specific table
-./livesync.sh reconcile --table public.orders
+./livesync.sh reconcile --table public.orders --yes
 
 # Reconcile multiple specific tables
 ./livesync.sh reconcile --table public.orders --table public.customers
@@ -418,36 +423,108 @@ This approach avoids duplicate key errors that would occur if the subscription s
 [INFO]  SOURCE: postgres://user:***@source-host:5432/mydb
 [INFO]  TARGET: postgres://tsdbadmin:***@target-host:38529/tsdb
 
-[INFO]  Running verification to identify mismatched tables...
-
-  TABLE                                              SOURCE          TARGET       DIFF
-  public.orders                                       148,230          148,112       -118
-  public.customers                                     12,001           12,001          0
-
-[ERROR] 1 row count mismatch(es), 0 checksum mismatch(es) out of 2 table(s)
-
 [INFO]  Tables to reconcile (1):
-    public.orders  (148230 rows on SOURCE)
+    public.orders  (SOURCE: 148230 rows, TARGET: 148112 rows)
 
-This will DROP the subscription 'tiger_livesync_sub', TRUNCATE 1 table(s) on TARGET, and restart livesync.
-Livesync will re-sync ALL tables from SOURCE (not just the mismatched ones).
+This will clean livesync state for 1 table(s), TRUNCATE them on TARGET, and restart livesync.
+Livesync will re-copy only the affected table(s). Other tables remain untouched.
 Continue? (y/N) y
 
 [INFO]  Stopping container 'livesync'...
 [OK]    Container stopped
 
-[INFO]  Dropping subscription 'tiger_livesync_sub' on TARGET...
+[INFO]  Cleaning livesync internal state for 1 table(s) on TARGET...
+[INFO]    Cleared 1 row(s) for public.orders (including chunks)
+
 [INFO]  Truncating 1 table(s) on TARGET...
 [OK]    Tables truncated successfully
 
-[INFO]  Restarting livesync container (will recreate subscription and re-sync data)...
+[INFO]  Restarting livesync container (will re-copy 1 table(s))...
 [OK]    Container 'livesync' is running
 
+[INFO]  Waiting for initial sync to complete before verifying...
+[INFO]  Polling livesync status (this may take a while for large tables)...
+
+[INFO]    3 table(s)/chunk(s) still syncing... (0s elapsed)
+[OK]    Initial sync complete
+
+  TABLE                                              SOURCE          TARGET       DIFF
+  public.orders                                       148,230          148,230          0
+  public.customers                                     12,001           12,001          0
+
+[OK]    All 2 table(s) verified — data is consistent
+
 [OK]    Reconciliation complete!
-[INFO]  Livesync will now re-sync all tables from SOURCE. Monitor progress with:
-[INFO]    ./livesync.sh logs --follow
-[INFO]  After sync completes, verify with:
-[INFO]    ./livesync.sh verify --checksum
+```
+
+---
+
+### cleanup
+
+Remove all livesync resources: stop the container, clean internal state and replication slot, drop schemas on TARGET, and drop the publication on SOURCE.
+
+```bash
+./livesync.sh cleanup [options]
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--keep-schema` | | Don't drop schema(s) on TARGET |
+| `--keep-publication` | | Don't drop publication on SOURCE |
+| `--yes`, `-y` | | Skip confirmation prompt |
+| `--env-file <path>` | `~/.live-sync.env` | Path to environment file |
+
+**How it works:**
+
+1. **Stop the livesync container**
+2. **Run `livesync --drop`** — uses the livesync container's built-in cleanup to remove `_ts_live_sync` catalog data on TARGET and the replication slot on SOURCE
+3. **Drop schema(s) on TARGET** (`CASCADE`) — removes all replicated tables and objects
+4. **Drop publication on SOURCE** — removes the logical replication publication
+
+**Examples:**
+
+```bash
+# Full teardown
+./livesync.sh cleanup --yes
+
+# Keep schemas on TARGET (only clean livesync state)
+./livesync.sh cleanup --keep-schema --yes
+
+# Keep publication on SOURCE
+./livesync.sh cleanup --keep-publication --yes
+
+# Keep both — only stops container and cleans internal state
+./livesync.sh cleanup --keep-schema --keep-publication --yes
+```
+
+**Example output:**
+
+```
+[INFO]  ==========================================
+[INFO]    Live-Sync Cleanup
+[INFO]  ==========================================
+
+[INFO]  This will:
+[INFO]    1. Stop and remove the livesync container
+[INFO]    2. Run livesync --drop to clean internal state and replication slot
+[INFO]    3. Drop schema(s) on TARGET (CASCADE)
+[INFO]    4. Drop publication 'tiger_livesync_pub' on SOURCE
+
+[INFO]  Stopping container 'livesync'...
+[OK]    Container stopped
+
+[INFO]  Running livesync --drop to clean internal state...
+[OK]    Internal state cleaned
+
+[INFO]  Dropping schema 'public' on TARGET (CASCADE)...
+[OK]    Schema(s) dropped on TARGET
+
+[INFO]  Dropping publication 'tiger_livesync_pub' on SOURCE...
+[OK]    Publication dropped on SOURCE
+
+[OK]    ==========================================
+[OK]      Cleanup complete!
+[OK]    ==========================================
 ```
 
 ---
@@ -520,6 +597,8 @@ Step 6    create publication on SOURCE
 Step 7    dump schema from SOURCE, restore on TARGET
   │
 Step 8    start livesync container
+  │
+Step 9    wait for sync + verify data consistency (--skip-verify to skip)
 ```
 
 Each step can be skipped individually with the corresponding `--skip-*` flag if it was already completed in a previous run.
@@ -782,8 +861,9 @@ If `verify` reports row count or checksum mismatches:
 
 1. Check if replication is still catching up: `./livesync.sh logs --follow`
 2. Wait for replication lag to reach zero, then re-run `./livesync.sh verify`
-3. If mismatches persist, use `./livesync.sh reconcile` to fix them — this drops the subscription, truncates affected tables, and restarts livesync for a clean re-sync
+3. If mismatches persist, use `./livesync.sh reconcile --table <schema.table>` to surgically re-sync only the affected tables
 4. If reconcile fails with FK constraint errors, use `./livesync.sh reconcile --all` to re-sync all tables together
+5. For a complete reset: `./livesync.sh cleanup --yes` followed by `./livesync.sh setup ...`
 
 ### Re-running setup after failure
 

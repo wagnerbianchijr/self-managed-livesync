@@ -12,6 +12,7 @@
 #   ./livesync.sh status
 #   ./livesync.sh verify  [--checksum] — compare data between SOURCE and TARGET
 #   ./livesync.sh reconcile [--table <t>] — fix mismatched tables via re-sync
+#   ./livesync.sh cleanup  [--keep-schema] [--keep-publication] — remove everything
 #   ./livesync.sh check   — verify and install prerequisites
 #
 set -euo pipefail
@@ -251,7 +252,8 @@ COMMANDS
   check               Verify and install prerequisites (Docker, psql, pg_dump, curl).
   check-connectivity  Test connectivity to SOURCE and TARGET databases.
   verify              Compare row counts (and checksums) between SOURCE and TARGET.
-  reconcile           Fix mismatched tables: drop subscription, truncate, re-sync.
+  reconcile           Fix mismatched tables: clean state, truncate, re-sync.
+  cleanup             Remove livesync: stop container, drop state, schemas, publication.
   update-check        Check Docker Hub for newer image versions.
 
 GLOBAL OPTIONS (must appear before the command)
@@ -270,6 +272,7 @@ SETUP OPTIONS
   --skip-publication        Skip publication creation (if already exists)
   --skip-schema-sync        Skip schema dump/restore (if already done)
   --skip-update-check       Skip Docker image version check
+  --skip-verify             Skip automatic data verification after sync
   --dry-run                 Validate everything without making changes
 
 VERIFY OPTIONS
@@ -288,6 +291,12 @@ RECONCILE OPTIONS
   --no-restart                Skip container stop/start
   --yes, -y                   Skip confirmation prompt
 
+CLEANUP OPTIONS
+  --env-file <path>           Path to .env file (default: ~/.live-sync.env)
+  --keep-schema               Don't drop schema(s) on TARGET
+  --keep-publication          Don't drop publication on SOURCE
+  --yes, -y                   Skip confirmation prompt
+
 START OPTIONS
   --env-file <path>         Path to .env file (default: ~/.live-sync.env)
 
@@ -296,14 +305,21 @@ LOGS OPTIONS
   --errors                  Filter for error messages only
 
 EXAMPLES
+  # Full setup (auto-verifies after sync completes)
   ./livesync.sh setup \
-    --source "postgres://postgres:123@20.25.0.137:5432/fleet_service?sslmode=require" \
-    --target "postgres://tsdbadmin:pass@host:38529/tsdb?sslmode=require" \
+    --source "postgres://user:pass@source:5432/db?sslmode=require" \
+    --target "postgres://user:pass@target:5432/tsdb?sslmode=require" \
     --schema public --schema analytics
 
-  ./livesync.sh start
+  # Monitor and verify
   ./livesync.sh logs --follow --errors
-  ./livesync.sh stop
+  ./livesync.sh verify --checksum
+
+  # Fix a mismatched table (auto-verifies after re-sync)
+  ./livesync.sh reconcile --table public.orders --yes
+
+  # Tear down everything and start fresh
+  ./livesync.sh cleanup --yes
 HELPTEXT
   exit 0
 }
@@ -820,6 +836,7 @@ cmd_setup() {
   SKIP_PUB=false
   SKIP_SCHEMA=false
   SKIP_UPDATE_CHECK=false
+  SKIP_VERIFY=false
   DRY_RUN=false
   LIVESYNC_REPO="$DEFAULT_LIVESYNC_REPO"
   LIVESYNC_TAG="$DEFAULT_LIVESYNC_TAG"
@@ -840,6 +857,7 @@ cmd_setup() {
       --skip-publication) SKIP_PUB=true;        shift ;;
       --skip-schema-sync)   SKIP_SCHEMA=true;       shift ;;
       --skip-update-check)  SKIP_UPDATE_CHECK=true;  shift ;;
+      --skip-verify)        SKIP_VERIFY=true;        shift ;;
       --dry-run)            DRY_RUN=true;            shift ;;
       -h|--help)            usage ;;
       *)                    die "Unknown option: $1" ;;
@@ -959,6 +977,15 @@ cmd_setup() {
   else
     start_container "$LIVESYNC_IMAGE" "$PUBLICATION" "$SUBSCRIPTION" "$SOURCE" "$TARGET"
     echo ""
+
+    # Step 9: Verify data consistency
+    if [[ "$SKIP_VERIFY" == "true" ]]; then
+      info "Skipping verification (--skip-verify)"
+      echo ""
+    else
+      wait_and_verify "$TARGET" "$SUBSCRIPTION" "$SOURCE" "${SCHEMAS[@]}"
+    fi
+
     ok "=========================================="
     ok "  Live-Sync setup complete!"
     ok "=========================================="
@@ -1097,11 +1124,92 @@ format_number() {
   printf "%'d" "$n" 2>/dev/null || echo "$n"
 }
 
+# Wait for livesync to finish syncing, then run verify
+# Usage: wait_and_verify <target> <subscription> <source> <schemas...>
+wait_and_verify() {
+  local target="$1" subscription="$2" source="$3"
+  shift 3
+  local schemas=("$@")
+
+  info "Waiting for initial sync to complete before verifying..."
+  info "Polling livesync status (this may take a while for large tables)..."
+  echo ""
+
+  local max_wait=600
+  local elapsed=0
+  local interval=10
+  while (( elapsed < max_wait )); do
+    local pending
+    pending=$(psql "$target" -tAX -c "
+      SELECT count(*) FROM _ts_live_sync.subscription_rel
+      WHERE subname = '${subscription}' AND state != 'r';
+    " 2>/dev/null) || pending="?"
+    if [[ "$pending" == "0" ]]; then
+      ok "Initial sync complete"
+      echo ""
+      break
+    fi
+    info "  ${pending} table(s)/chunk(s) still syncing... (${elapsed}s elapsed)"
+    sleep "$interval"
+    elapsed=$((elapsed + interval))
+  done
+  if (( elapsed >= max_wait )); then
+    warn "Timed out waiting for sync (${max_wait}s). Running verify anyway..."
+    echo ""
+  fi
+  verify_data "$source" "$target" "false" "0" "${schemas[@]}"
+  echo ""
+}
+
 # Drop subscription on TARGET (so livesync can recreate it cleanly)
+# Livesync may use a prefixed name, so we search pg_subscription dynamically
 drop_subscription() {
   local target="$1" subscription="$2"
-  info "Dropping subscription '${subscription}' on TARGET..."
-  psql "$target" -c "DROP SUBSCRIPTION IF EXISTS ${subscription};" 2>&1
+  local actual_sub
+  actual_sub=$(psql "$target" -tAX -c \
+    "SELECT subname FROM pg_subscription WHERE subname LIKE '%${subscription}%' LIMIT 1;") || true
+  if [[ -n "$actual_sub" ]]; then
+    info "Dropping subscription '${actual_sub}' on TARGET..."
+    psql "$target" -c "DROP SUBSCRIPTION IF EXISTS \"${actual_sub}\";" 2>&1
+  else
+    info "No PostgreSQL subscription found matching '${subscription}' on TARGET (livesync manages replication internally)"
+  fi
+}
+
+# Clean livesync internal state for specific tables on TARGET so it re-copies them.
+# The replication slot on SOURCE is kept — livesync reconnects at its current LSN
+# and only re-does initial copy for the tables whose state rows are missing.
+# For hypertables, this also removes all associated chunk rows (via parent_rrelid).
+clean_livesync_state() {
+  local target="$1" subscription="$2"
+  shift 2
+  local tables=("$@")
+
+  info "Cleaning livesync internal state for ${#tables[@]} table(s) on TARGET..."
+  for table in "${tables[@]}"; do
+    local schema="${table%%.*}"
+    local relname="${table#*.}"
+    # Delete the table row and any chunk rows that reference it (hypertables)
+    local deleted
+    deleted=$(psql "$target" -tAX -c "
+      WITH parent AS (
+        SELECT rrelid FROM _ts_live_sync.subscription_rel
+        WHERE subname = '${subscription}'
+          AND schemaname = '${schema}'
+          AND tablename = '${relname}'
+      )
+      DELETE FROM _ts_live_sync.subscription_rel
+      WHERE subname = '${subscription}'
+        AND (
+          (schemaname = '${schema}' AND tablename = '${relname}')
+          OR parent_rrelid IN (SELECT rrelid FROM parent)
+        )
+      RETURNING tablename;
+    " 2>&1) || warn "Could not clean state for '${table}'"
+    local count
+    count=$(echo "$deleted" | grep -c '.' 2>/dev/null) || count=0
+    info "  Cleared ${count} row(s) for ${table} (including chunks)"
+  done
 }
 
 # Truncate specified tables on TARGET
@@ -1405,25 +1513,26 @@ cmd_reconcile() {
   local table_count=${#tables_to_reconcile[@]}
   info "Tables to reconcile (${table_count}):"
   for t in "${tables_to_reconcile[@]}"; do
-    local rc
-    rc=$(get_row_count "$SOURCE" "$t" 2>/dev/null) || rc="?"
-    echo "    ${t}  (${rc} rows on SOURCE)"
+    local src_rc tgt_rc
+    src_rc=$(get_row_count "$SOURCE" "$t" 2>/dev/null) || src_rc="?"
+    tgt_rc=$(get_row_count "$TARGET" "$t" 2>/dev/null) || tgt_rc="?"
+    echo "    ${t}  (SOURCE: ${src_rc} rows, TARGET: ${tgt_rc} rows)"
   done
   echo ""
 
   # Dry-run exit
   if [[ "$dry_run" == "true" ]]; then
     info "[dry-run] Would stop livesync container"
-    info "[dry-run] Would drop subscription '${SUBSCRIPTION}' on TARGET"
+    info "[dry-run] Would clean livesync internal state for ${table_count} table(s) on TARGET"
     info "[dry-run] Would truncate ${table_count} table(s) on TARGET"
-    info "[dry-run] Would restart livesync container (recreates subscription with copy_data=true)"
+    info "[dry-run] Would restart livesync container (re-copies only the cleaned tables)"
     return 0
   fi
 
   # Confirmation
   if [[ "$skip_confirm" != "true" ]]; then
-    printf "%b" "${YELLOW}This will DROP the subscription '${SUBSCRIPTION}', TRUNCATE ${table_count} table(s) on TARGET, and restart livesync.${NC}\n"
-    printf "%b" "${YELLOW}Livesync will re-sync ALL tables from SOURCE (not just the mismatched ones).${NC}\n"
+    printf "%b" "${YELLOW}This will clean livesync state for ${table_count} table(s), TRUNCATE them on TARGET, and restart livesync.${NC}\n"
+    printf "%b" "${YELLOW}Livesync will re-copy only the affected table(s). Other tables remain untouched.${NC}\n"
     read -rp "Continue? (y/N) " confirm
     if [[ ! "$confirm" =~ ^[Yy] ]]; then
       info "Aborted"
@@ -1440,10 +1549,8 @@ cmd_reconcile() {
   stop_container
   echo ""
 
-  # Step 2: Drop subscription on TARGET
-  if ! drop_subscription "$TARGET" "$SUBSCRIPTION"; then
-    warn "Failed to drop subscription (may not exist). Continuing..."
-  fi
+  # Step 2: Clean livesync internal state for the specific tables on TARGET
+  clean_livesync_state "$TARGET" "$SUBSCRIPTION" "${tables_to_reconcile[@]}"
   echo ""
 
   # Step 3: Truncate mismatched tables on TARGET
@@ -1456,21 +1563,23 @@ cmd_reconcile() {
   ok "Tables truncated successfully"
   echo ""
 
-  # Step 4: Restart livesync container (recreates subscription + initial copy)
+  # Step 4: Restart livesync container
+  # It reconnects to the existing replication slot and re-copies only the tables
+  # whose state was cleared in step 2. Other tables continue streaming normally.
   if [[ "$no_restart" != "true" ]]; then
-    info "Restarting livesync container (will recreate subscription and re-sync data)..."
+    info "Restarting livesync container (will re-copy ${table_count} table(s))..."
     start_container "$LIVESYNC_IMAGE" "$PUBLICATION" "$SUBSCRIPTION" "$SOURCE" "$TARGET"
+    echo ""
+
+    # Step 5: Wait for sync and verify
+    wait_and_verify "$TARGET" "$SUBSCRIPTION" "$SOURCE" "${SCHEMAS[@]}"
   else
     info "Skipping container restart (--no-restart). Start manually with:"
     info "  ./livesync.sh start"
+    echo ""
   fi
 
-  echo ""
   ok "Reconciliation complete!"
-  info "Livesync will now re-sync all tables from SOURCE. Monitor progress with:"
-  info "  ./livesync.sh logs --follow"
-  info "After sync completes, verify with:"
-  info "  ./livesync.sh verify --checksum"
 }
 
 # ─── Command: update-check ─────────────────────────────────────────────────
@@ -1496,6 +1605,109 @@ cmd_update_check() {
   fi
 
   check_image_updates
+}
+
+# ─── Command: cleanup ──────────────────────────────────────────────────────
+cmd_cleanup() {
+  local env_file="$DEFAULT_ENV_FILE"
+  local skip_confirm=false
+  local keep_schema=false
+  local keep_publication=false
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --env-file)           env_file="$2";          shift 2 ;;
+      --keep-schema)        keep_schema=true;       shift ;;
+      --keep-publication)   keep_publication=true;   shift ;;
+      --yes|-y)             skip_confirm=true;       shift ;;
+      -h|--help)            usage ;;
+      *)                    die "Unknown option: $1" ;;
+    esac
+  done
+
+  load_env_file "$env_file"
+
+  echo ""
+  info "=========================================="
+  info "  Live-Sync Cleanup"
+  info "=========================================="
+  echo ""
+  info "SOURCE: $(mask_uri "$SOURCE")"
+  info "TARGET: $(mask_uri "$TARGET")"
+  info "SCHEMA(S): $(IFS=','; echo "${SCHEMAS[*]}")"
+  echo ""
+
+  info "This will:"
+  info "  1. Stop and remove the livesync container"
+  info "  2. Run livesync --drop to clean internal state and replication slot"
+  if [[ "$keep_schema" != "true" ]]; then
+    info "  3. Drop schema(s) on TARGET (CASCADE)"
+  else
+    info "  3. Keep schema(s) on TARGET (--keep-schema)"
+  fi
+  if [[ "$keep_publication" != "true" ]]; then
+    info "  4. Drop publication '${PUBLICATION}' on SOURCE"
+  else
+    info "  4. Keep publication on SOURCE (--keep-publication)"
+  fi
+  echo ""
+
+  if [[ "$skip_confirm" != "true" ]]; then
+    printf "%b" "${YELLOW}This is destructive and cannot be undone.${NC}\n"
+    read -rp "Continue? (y/N) " confirm
+    if [[ ! "$confirm" =~ ^[Yy] ]]; then
+      info "Aborted"
+      return 0
+    fi
+  fi
+  echo ""
+
+  # Step 1: Stop livesync container
+  stop_container
+  echo ""
+
+  # Step 2: Run livesync --drop to clean _ts_live_sync catalog and replication slot
+  info "Running livesync --drop to clean internal state..."
+  docker run --rm \
+    --name "${CONTAINER_NAME}-cleanup" \
+    --network host \
+    "$LIVESYNC_IMAGE" run \
+    --publication "$PUBLICATION" \
+    --subscription "$SUBSCRIPTION" \
+    --source "$SOURCE" \
+    --target "$TARGET" \
+    --drop 2>&1 || warn "livesync --drop returned non-zero (may already be clean)"
+  ok "Internal state cleaned"
+  echo ""
+
+  # Step 3: Drop schema(s) on TARGET
+  if [[ "$keep_schema" != "true" ]]; then
+    for schema in "${SCHEMAS[@]}"; do
+      info "Dropping schema '${schema}' on TARGET (CASCADE)..."
+      psql "$TARGET" -c "DROP SCHEMA IF EXISTS ${schema} CASCADE;" 2>&1
+    done
+    ok "Schema(s) dropped on TARGET"
+  else
+    info "Keeping schema(s) on TARGET (--keep-schema)"
+  fi
+  echo ""
+
+  # Step 4: Drop publication on SOURCE
+  if [[ "$keep_publication" != "true" ]]; then
+    info "Dropping publication '${PUBLICATION}' on SOURCE..."
+    psql "$SOURCE" -c "DROP PUBLICATION IF EXISTS ${PUBLICATION};" 2>&1
+    ok "Publication dropped on SOURCE"
+  else
+    info "Keeping publication on SOURCE (--keep-publication)"
+  fi
+  echo ""
+
+  ok "=========================================="
+  ok "  Cleanup complete!"
+  ok "=========================================="
+  echo ""
+  info "To set up again, run:"
+  info "  ./livesync.sh setup --source \"\$SOURCE\" --target \"\$TARGET\" --schema <name>"
 }
 
 # ─── Main ────────────────────────────────────────────────────────────────────
@@ -1543,6 +1755,7 @@ main() {
     check-connectivity)  cmd_check_connectivity "$@" ;;
     verify)              cmd_verify "$@" ;;
     reconcile)           cmd_reconcile "$@" ;;
+    cleanup)             cmd_cleanup "$@" ;;
     update-check)   cmd_update_check "$@" ;;
     -h|--help|help) usage ;;
     *)       die "Unknown command: ${command}. Run './livesync.sh --help' for usage." ;;
