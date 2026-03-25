@@ -762,7 +762,10 @@ start_container() {
 
   info "Starting livesync container..."
 
-  docker run -d --rm \
+  # Remove stale stopped container with the same name (if any)
+  docker rm "$CONTAINER_NAME" 2>/dev/null || true
+
+  docker run -d \
     --name "$CONTAINER_NAME" \
     --network host \
     "$livesync_image" run \
@@ -787,8 +790,11 @@ stop_container() {
   if docker ps -q -f "name=${CONTAINER_NAME}" | grep -q .; then
     info "Stopping container '${CONTAINER_NAME}'..."
     docker stop "$CONTAINER_NAME"
-    ok "Container stopped"
+    docker rm "$CONTAINER_NAME" 2>/dev/null || true
+    ok "Container stopped and removed"
   else
+    # Remove stopped container if it exists
+    docker rm "$CONTAINER_NAME" 2>/dev/null || true
     warn "Container '${CONTAINER_NAME}' is not running"
   fi
 }
