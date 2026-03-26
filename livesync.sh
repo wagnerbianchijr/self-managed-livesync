@@ -21,8 +21,8 @@ set -euo pipefail
 DEFAULT_PUBLICATION="tiger_livesync_pub"
 DEFAULT_SUBSCRIPTION="tiger_livesync_sub"
 DEFAULT_LIVESYNC_REPO="timescale/live-sync"
-DEFAULT_LIVESYNC_TAG="v0.13.0"
-DEFAULT_LIVESYNC_IMAGE="${DEFAULT_LIVESYNC_REPO}@sha256:b6ed48cd6667f789775d36360c4a804ace57b63f4c600cb0764c37ad8370e92c"
+DEFAULT_LIVESYNC_TAG="v0.13.4"
+DEFAULT_LIVESYNC_IMAGE="${DEFAULT_LIVESYNC_REPO}@sha256:fa0b08038be4cd749cd983a8eef13012011ad5b6bd7c828e5769250dffd575f6"
 DEFAULT_PG_REPO="postgres"
 DEFAULT_PG_TAG="18-alpine"
 DEFAULT_PG_IMAGE="${DEFAULT_PG_REPO}:${DEFAULT_PG_TAG}"
@@ -268,7 +268,7 @@ SETUP OPTIONS
   --livesync-image <image>  Live-sync Docker image (default: timescale/live-sync:v0.13.0)
   --pg-image <image>        Postgres helper image (default: postgres:18-alpine)
   --env-file <path>         Path to .env file (default: ~/.live-sync.env)
-  --skip-guc-config         Skip SOURCE GUC configuration (if already done)
+  --skip-guc-config         Skip SOURCE GUC configuration (if already done) 
   --skip-publication        Skip publication creation (if already exists)
   --skip-schema-sync        Skip schema dump/restore (if already done)
   --skip-update-check       Skip Docker image version check
@@ -596,6 +596,142 @@ test_connectivity() {
   fi
 }
 
+# ─── Hypertable compatibility check ───────────────────────────────────────────
+# 1. Compares TimescaleDB extension versions on SOURCE and TARGET.
+#    A mismatch can cause catalog incompatibilities (e.g. chunk.dropped removal
+#    in 2.26.0) that silently break hypertable replication.
+# 2. If SOURCE has hypertables, verifies the chunk catalog schema is compatible
+#    with live-sync's chunk discovery queries.
+check_hypertable_compat() {
+  local source="$1" target="$2"
+  shift 2
+  local schemas=("$@")
+
+  # ── Step 1: Compare TimescaleDB versions ──────────────────────────────────
+  local src_tsdb_version tgt_tsdb_version
+
+  src_tsdb_version=$(psql "$source" -tAX -c \
+    "SELECT extversion FROM pg_extension WHERE extname = 'timescaledb';" 2>/dev/null) || true
+  tgt_tsdb_version=$(psql "$target" -tAX -c \
+    "SELECT extversion FROM pg_extension WHERE extname = 'timescaledb';" 2>/dev/null) || true
+
+  if [[ -z "$src_tsdb_version" && -z "$tgt_tsdb_version" ]]; then
+    info "Neither SOURCE nor TARGET has TimescaleDB — skipping compatibility check"
+    return 0
+  fi
+
+  # Report what we found
+  if [[ -n "$src_tsdb_version" ]]; then
+    info "SOURCE TimescaleDB: ${src_tsdb_version}"
+  else
+    info "SOURCE does not have TimescaleDB"
+  fi
+  if [[ -n "$tgt_tsdb_version" ]]; then
+    info "TARGET TimescaleDB: ${tgt_tsdb_version}"
+  else
+    info "TARGET does not have TimescaleDB"
+  fi
+
+  # Compare versions when both sides have TimescaleDB
+  if [[ -n "$src_tsdb_version" && -n "$tgt_tsdb_version" ]]; then
+    if [[ "$src_tsdb_version" != "$tgt_tsdb_version" ]]; then
+      echo ""
+      warn "=========================================="
+      warn "  TimescaleDB Version Mismatch"
+      warn "=========================================="
+      echo ""
+      warn "SOURCE: TimescaleDB ${src_tsdb_version}"
+      warn "TARGET: TimescaleDB ${tgt_tsdb_version}"
+      echo ""
+      warn "Mismatched versions can cause catalog incompatibilities that"
+      warn "silently break hypertable chunk replication (e.g. the chunk.dropped"
+      warn "column was removed in 2.26.0)."
+      echo ""
+      warn "Recommended: match the TimescaleDB version on both sides."
+      echo ""
+      read -rp "Continue despite version mismatch? (y/N) " confirm
+      if [[ ! "$confirm" =~ ^[Yy] ]]; then
+        die "Aborted — align TimescaleDB versions before retrying"
+      fi
+      warn "Continuing with mismatched TimescaleDB versions"
+      echo ""
+    else
+      ok "TimescaleDB versions match (${src_tsdb_version})"
+    fi
+  fi
+
+  # ── Step 2: Check chunk catalog compatibility (SOURCE only) ───────────────
+  if [[ -z "$src_tsdb_version" ]]; then
+    return 0
+  fi
+
+  # Build schema filter
+  local arr="ARRAY["
+  local first=true
+  for s in "${schemas[@]}"; do
+    if [[ "$first" == "true" ]]; then first=false; else arr+=","; fi
+    arr+="'${s}'"
+  done
+  arr+="]"
+
+  # Check if any hypertables exist in the selected schemas
+  local hypertable_count
+  hypertable_count=$(psql "$source" -tAX -c "
+    SELECT count(*) FROM timescaledb_information.hypertables
+    WHERE hypertable_schema = ANY(${arr});
+  " 2>/dev/null) || hypertable_count="0"
+
+  if [[ "$hypertable_count" == "0" ]]; then
+    info "No hypertables found in selected schema(s) — no chunk compatibility concerns"
+    return 0
+  fi
+
+  info "Found ${hypertable_count} hypertable(s) in selected schema(s)"
+
+  # Check if _timescaledb_catalog.chunk has the 'dropped' column
+  local has_dropped
+  has_dropped=$(psql "$source" -tAX -c "
+    SELECT count(*) FROM information_schema.columns
+    WHERE table_schema = '_timescaledb_catalog'
+      AND table_name = 'chunk'
+      AND column_name = 'dropped';
+  " 2>/dev/null) || has_dropped="?"
+
+  if [[ "$has_dropped" == "0" ]]; then
+    echo ""
+    err "=========================================="
+    err "  Hypertable Chunk Catalog Incompatibility"
+    err "=========================================="
+    echo ""
+    err "SOURCE has TimescaleDB ${src_tsdb_version} which removed the 'dropped'"
+    err "column from _timescaledb_catalog.chunk."
+    err ""
+    err "Live-sync queries this column to discover hypertable chunks."
+    err "Without it, hypertables will appear synced but contain 0 rows."
+    echo ""
+    err "Affected hypertable(s):"
+    psql "$source" -tAX -c "
+      SELECT '  - ' || hypertable_schema || '.' || hypertable_name
+      FROM timescaledb_information.hypertables
+      WHERE hypertable_schema = ANY(${arr})
+      ORDER BY 1;
+    " 2>/dev/null || true
+    echo ""
+    warn "Options:"
+    warn "  1. Match SOURCE version to TARGET: ALTER EXTENSION timescaledb UPDATE TO '${tgt_tsdb_version:-2.25.x}';"
+    warn "  2. Use a newer live-sync version that supports TimescaleDB ${src_tsdb_version}"
+    warn "  3. Continue anyway (hypertables will NOT sync data)"
+    echo ""
+    read -rp "Continue despite this issue? (y/N) " confirm
+    if [[ ! "$confirm" =~ ^[Yy] ]]; then
+      die "Aborted — fix the TimescaleDB version incompatibility before retrying"
+    fi
+    warn "Continuing — hypertable data may not sync correctly"
+  else
+    ok "SOURCE chunk catalog is compatible with live-sync (dropped column present)"
+  fi
+}
+
 # ─── GUC configuration ──────────────────────────────────────────────────────
 configure_source_gucs() {
   local source="$1"
@@ -699,17 +835,17 @@ write_env_file() {
   schemas_csv=$(IFS=','; echo "${SCHEMAS[*]}")
 
   cat > "$env_file" <<EOF
-SOURCE=${SOURCE}
-TARGET=${TARGET}
-SCHEMAS=${schemas_csv}
-LIVESYNC_IMAGE=${LIVESYNC_IMAGE}
-PG_IMAGE=${PG_IMAGE}
-PUBLICATION=${PUBLICATION}
-SUBSCRIPTION=${SUBSCRIPTION}
-LIVESYNC_REPO=${LIVESYNC_REPO:-$DEFAULT_LIVESYNC_REPO}
-LIVESYNC_TAG=${LIVESYNC_TAG:-$DEFAULT_LIVESYNC_TAG}
-PG_REPO=${PG_REPO:-$DEFAULT_PG_REPO}
-PG_TAG=${PG_TAG:-$DEFAULT_PG_TAG}
+export SOURCE=${SOURCE}
+export TARGET=${TARGET}
+export SCHEMAS=${schemas_csv}
+export LIVESYNC_IMAGE=${LIVESYNC_IMAGE}
+export PG_IMAGE=${PG_IMAGE}
+export PUBLICATION=${PUBLICATION}
+export SUBSCRIPTION=${SUBSCRIPTION}
+export LIVESYNC_REPO=${LIVESYNC_REPO:-$DEFAULT_LIVESYNC_REPO}
+export LIVESYNC_TAG=${LIVESYNC_TAG:-$DEFAULT_LIVESYNC_TAG}
+export PG_REPO=${PG_REPO:-$DEFAULT_PG_REPO}
+export PG_TAG=${PG_TAG:-$DEFAULT_PG_TAG}
 EOF
 
   chmod 600 "$env_file"
@@ -933,6 +1069,10 @@ cmd_setup() {
   test_connectivity "TARGET" "$TARGET" "$PG_IMAGE" || exit 1
   echo ""
 
+  # Step 4.5: Check TimescaleDB compatibility for hypertable replication
+  check_hypertable_compat "$SOURCE" "$TARGET" "${SCHEMAS[@]}"
+  echo ""
+
   # ── From here on, steps modify databases or start the container ──
 
   # Step 5: Configure SOURCE GUCs
@@ -1144,6 +1284,33 @@ wait_and_verify() {
   local max_wait=600
   local elapsed=0
   local interval=10
+
+  # Wait for livesync to register relations in subscription_rel before polling.
+  # Without this, we may see 0 pending before chunks are even registered.
+  local reg_wait=0
+  local reg_max=60
+  info "  Waiting for livesync to register relations..."
+  while (( reg_wait < reg_max )); do
+    local total
+    total=$(psql "$target" -tAX -c "
+      SELECT count(*) FROM _ts_live_sync.subscription_rel
+      WHERE subname = '${subscription}';
+    " 2>/dev/null) || total="0"
+    if [[ "$total" =~ ^[0-9]+$ ]] && (( total > 0 )); then
+      info "  ${total} relation(s) registered, polling for sync completion..."
+      break
+    fi
+    sleep 5
+    reg_wait=$((reg_wait + 5))
+  done
+
+  # Give livesync a moment to register all chunks (not just the first one)
+  sleep 10
+
+  local prev_pending=""
+  local stuck_since=0
+  local stuck_threshold=120  # seconds with no progress before showing details and moving on
+
   while (( elapsed < max_wait )); do
     local pending
     pending=$(psql "$target" -tAX -c "
@@ -1155,7 +1322,35 @@ wait_and_verify() {
       echo ""
       break
     fi
-    info "  ${pending} table(s)/chunk(s) still syncing... (${elapsed}s elapsed)"
+
+    # Track if we're making progress
+    if [[ "$pending" == "$prev_pending" ]]; then
+      stuck_since=$((stuck_since + interval))
+    else
+      stuck_since=0
+      prev_pending="$pending"
+    fi
+
+    # If stuck on the same count, show which relations are pending
+    if (( stuck_since > 0 && stuck_since % 60 == 0 )); then
+      warn "  ${pending} relation(s) not progressing for ${stuck_since}s — pending relations:"
+      psql "$target" -tAX -c "
+        SELECT '    - ' || rrelid::regclass || ' (state: ' || state || ')'
+        FROM _ts_live_sync.subscription_rel
+        WHERE subname = '${subscription}' AND state != 'r'
+        ORDER BY 1;
+      " 2>/dev/null || true
+    else
+      info "  ${pending} table(s)/chunk(s) still syncing... (${elapsed}s elapsed)"
+    fi
+
+    # If stuck beyond threshold, move on to verify
+    if (( stuck_since >= stuck_threshold )); then
+      warn "  No progress for ${stuck_threshold}s. Proceeding to verification..."
+      echo ""
+      break
+    fi
+
     sleep "$interval"
     elapsed=$((elapsed + interval))
   done
@@ -1471,6 +1666,10 @@ cmd_reconcile() {
   echo ""
   info "SOURCE: $(mask_uri "$SOURCE")"
   info "TARGET: $(mask_uri "$TARGET")"
+  echo ""
+
+  # Pre-flight: check hypertable compatibility
+  check_hypertable_compat "$SOURCE" "$TARGET" "${SCHEMAS[@]}"
   echo ""
 
   # Determine tables to reconcile
