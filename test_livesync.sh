@@ -295,6 +295,19 @@ run_test_match "reconcile: unknown option"         1 "Unknown option"  bash "$SC
 run_test_match "reconcile: --table and --all"      1 "mutually exclusive" bash "$SCRIPT" reconcile --table public.t1 --all --env-file "$ENV_FILE"
 run_test_match "reconcile: missing env file"       1 "Environment file not found" bash "$SCRIPT" reconcile --env-file /tmp/nonexistent-$$.env
 run_test_match "reconcile: dry-run banner"         1 "DRY RUN"        bash "$SCRIPT" reconcile --table public.t1 --dry-run --env-file "$ENV_FILE"
+run_test_match "reconcile: --full-table accepted"  1 "DRY RUN"        bash "$SCRIPT" reconcile --table public.t1 --full-table --dry-run --env-file "$ENV_FILE"
+echo ""
+
+# ── 20. New flags and commands ──────────────────────────────────────────────
+echo -e "${YELLOW}20. New flags and commands${NC}"
+run_test_match "skip-dump-restore accepted"        1 "SCHEMA"  bash "$SCRIPT" setup --source "$SRC" --target "$TGT" --schema s1 --skip-dump-restore --skip-update-check
+run_test_match "defer-indexes accepted"            1 "SCHEMA"  bash "$SCRIPT" setup --source "$SRC" --target "$TGT" --schema s1 --defer-indexes --skip-update-check
+run_test_match "skip-hypertable-creation accepted" 1 "SCHEMA"  bash "$SCRIPT" setup --source "$SRC" --target "$TGT" --schema s1 --skip-hypertable-creation --skip-update-check
+run_test_match "help shows apply-indexes"          0 "apply-indexes"  bash "$SCRIPT" --help
+run_test_match "help shows defer-indexes"          0 "defer-indexes"  bash "$SCRIPT" --help
+run_test_match "help shows full-table"             0 "full-table"     bash "$SCRIPT" --help
+run_test_match "help shows skip-dump-restore"      0 "skip-dump-restore" bash "$SCRIPT" --help
+run_test_match "apply-indexes: missing env"        1 "Environment file not found" bash "$SCRIPT" apply-indexes --env-file /tmp/nonexistent-$$.env
 echo ""
 
 # ── Summary ───────────────────────────────────────────────────────────────

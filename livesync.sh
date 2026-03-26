@@ -252,7 +252,8 @@ COMMANDS
   check               Verify and install prerequisites (Docker, psql, pg_dump, curl).
   check-connectivity  Test connectivity to SOURCE and TARGET databases.
   verify              Compare row counts (and checksums) between SOURCE and TARGET.
-  reconcile           Fix mismatched tables: clean state, truncate, re-sync.
+  reconcile           Fix mismatched tables (chunk-level for hypertables).
+  apply-indexes       Apply deferred indexes/constraints after data sync.
   cleanup             Remove livesync: stop container, drop state, schemas, publication.
   update-check        Check Docker Hub for newer image versions.
 
@@ -270,9 +271,12 @@ SETUP OPTIONS
   --env-file <path>         Path to .env file (default: ~/.live-sync.env)
   --skip-guc-config         Skip SOURCE GUC configuration (if already done) 
   --skip-publication        Skip publication creation (if already exists)
-  --skip-schema-sync        Skip schema dump/restore (if already done)
+  --skip-dump-restore       Skip schema dump/restore (if already done)
+  --skip-schema-sync        Alias for --skip-dump-restore
   --skip-update-check       Skip Docker image version check
   --skip-verify             Skip automatic data verification after sync
+  --skip-hypertable-creation  Skip automatic hypertable creation on TARGET
+  --defer-indexes           Defer secondary indexes and FK constraints until after data sync
   --dry-run                 Validate everything without making changes
 
 VERIFY OPTIONS
@@ -287,6 +291,8 @@ RECONCILE OPTIONS
   --checksum-max-rows <n>     Skip checksum for tables exceeding n rows
   --table <schema.table>      Reconcile specific table(s) (repeatable)
   --all                       Reconcile all tables (skip verification step)
+  --full-table                Force full-table truncate even for hypertables
+                              (default: chunk-level reconcile for hypertables)
   --dry-run                   Show what would happen without making changes
   --no-restart                Skip container stop/start
   --yes, -y                   Skip confirmation prompt
@@ -784,14 +790,15 @@ create_publication() {
 
 # ─── Schema dump & restore ───────────────────────────────────────────────────
 # sync_schema SOURCE TARGET SCHEMA1 [SCHEMA2 ...]
-sync_schema() {
+# Dump and restore table structures only (pre-data: tables, PKs, sequences, types).
+# Secondary indexes, FKs, and triggers are excluded — use sync_schema_post_data() for those.
+sync_schema_structure() {
   local source="$1" target="$2"
   shift 2
   local schemas=("$@")
 
   mkdir -p "$DUMP_DIR"
 
-  # Build --schema=X flags for pg_dump
   local schema_flags=()
   for s in "${schemas[@]}"; do
     schema_flags+=("--schema=${s}")
@@ -800,9 +807,9 @@ sync_schema() {
   local schema_list
   schema_list=$(IFS=','; echo "${schemas[*]}")
   schema_list="${schema_list//,/, }"
-  local dump_file="${DUMP_DIR}/schemas.sql"
+  local dump_file="${DUMP_DIR}/schemas-pre-data.sql"
 
-  info "Dumping schema(s) '${schema_list}' from SOURCE (schema-only, no data)..."
+  info "Dumping table structures from SOURCE (pre-data: tables, PKs, sequences)..."
 
   pg_dump "$source" \
     --no-privileges \
@@ -811,17 +818,162 @@ sync_schema() {
     --no-subscriptions \
     --no-table-access-method \
     --no-tablespaces \
-    --schema-only \
+    --section=pre-data \
     "${schema_flags[@]}" \
     --file="$dump_file"
 
-  ok "Schema(s) dumped to ${dump_file}"
+  ok "Table structures dumped to ${dump_file}"
 
-  info "Restoring schema(s) to TARGET..."
-  # Use ON_ERROR_STOP=0 because some warnings (circular FK, hypertables) are harmless
+  info "Restoring table structures to TARGET..."
   psql "$target" -v ON_ERROR_STOP=0 -f "$dump_file"
 
-  ok "Schema(s) restored to TARGET"
+  ok "Table structures restored to TARGET"
+}
+
+# Dump and restore post-data DDL (secondary indexes, FK constraints, triggers).
+sync_schema_post_data() {
+  local source="$1" target="$2"
+  shift 2
+  local schemas=("$@")
+
+  mkdir -p "$DUMP_DIR"
+
+  local schema_flags=()
+  for s in "${schemas[@]}"; do
+    schema_flags+=("--schema=${s}")
+  done
+
+  local dump_file="${DUMP_DIR}/schemas-post-data.sql"
+
+  info "Dumping indexes, constraints, and triggers from SOURCE (post-data)..."
+
+  pg_dump "$source" \
+    --no-privileges \
+    --no-owner \
+    --no-publications \
+    --no-subscriptions \
+    --no-table-access-method \
+    --no-tablespaces \
+    --section=post-data \
+    "${schema_flags[@]}" \
+    --file="$dump_file"
+
+  ok "Post-data DDL dumped to ${dump_file}"
+
+  info "Applying indexes, constraints, and triggers to TARGET..."
+  psql "$target" -v ON_ERROR_STOP=0 -f "$dump_file"
+
+  ok "Indexes, constraints, and triggers applied to TARGET"
+}
+
+# Full schema sync: structure + post-data (default behavior without --defer-indexes)
+sync_schema() {
+  local source="$1" target="$2"
+  shift 2
+  local schemas=("$@")
+
+  sync_schema_structure "$source" "$target" "${schemas[@]}"
+  sync_schema_post_data "$source" "$target" "${schemas[@]}"
+}
+
+# ─── Create hypertables on TARGET ──────────────────────────────────────────
+# After schema sync, detect hypertables on SOURCE and create them on TARGET.
+create_hypertables_on_target() {
+  local source="$1" target="$2"
+  shift 2
+  local schemas=("$@")
+
+  # Check if SOURCE has TimescaleDB
+  local src_tsdb
+  src_tsdb=$(psql "$source" -tAX -c \
+    "SELECT extversion FROM pg_extension WHERE extname = 'timescaledb';" 2>/dev/null) || true
+  if [[ -z "$src_tsdb" ]]; then
+    info "SOURCE does not have TimescaleDB — skipping hypertable creation"
+    return 0
+  fi
+
+  # Check if TARGET has TimescaleDB
+  local tgt_tsdb
+  tgt_tsdb=$(psql "$target" -tAX -c \
+    "SELECT extversion FROM pg_extension WHERE extname = 'timescaledb';" 2>/dev/null) || true
+  if [[ -z "$tgt_tsdb" ]]; then
+    warn "TARGET does not have TimescaleDB — cannot create hypertables"
+    return 0
+  fi
+
+  # Build schema filter
+  local arr="ARRAY["
+  local first=true
+  for s in "${schemas[@]}"; do
+    if [[ "$first" == "true" ]]; then first=false; else arr+=","; fi
+    arr+="'${s}'"
+  done
+  arr+="]"
+
+  info "Detecting hypertables on SOURCE to create on TARGET..."
+
+  local hypertable_data
+  hypertable_data=$(psql "$source" -tAX -F'|' -c "
+    SELECT h.hypertable_schema,
+           h.hypertable_name,
+           d.column_name,
+           COALESCE(d.time_interval::text, d.integer_interval::text) AS chunk_interval
+    FROM timescaledb_information.hypertables h
+    JOIN timescaledb_information.dimensions d
+      ON d.hypertable_schema = h.hypertable_schema
+      AND d.hypertable_name = h.hypertable_name
+    WHERE h.hypertable_schema = ANY(${arr})
+      AND d.dimension_number = 1
+    ORDER BY h.hypertable_schema, h.hypertable_name;
+  " 2>/dev/null) || true
+
+  if [[ -z "$hypertable_data" ]]; then
+    info "No hypertables found in selected schema(s)"
+    return 0
+  fi
+
+  local created=0 skipped=0
+
+  while IFS='|' read -r ht_schema ht_name col_name chunk_interval; do
+    [[ -z "$ht_schema" ]] && continue
+
+    local fqn="${ht_schema}.${ht_name}"
+
+    # Check if already a hypertable on TARGET
+    local already
+    already=$(psql "$target" -tAX -c "
+      SELECT count(*) FROM timescaledb_information.hypertables
+      WHERE hypertable_schema = '${ht_schema}' AND hypertable_name = '${ht_name}';
+    " 2>/dev/null) || already="0"
+
+    if [[ "$already" -gt 0 ]]; then
+      info "  ${fqn} — already a hypertable on TARGET, skipping"
+      skipped=$((skipped + 1))
+      continue
+    fi
+
+    # Determine if chunk_interval is time-based or integer-based
+    local interval_arg
+    if [[ "$chunk_interval" =~ ^[0-9]+$ ]]; then
+      interval_arg="${chunk_interval}"
+    else
+      interval_arg="INTERVAL '${chunk_interval}'"
+    fi
+
+    info "  Creating hypertable ${fqn} (column: ${col_name}, interval: ${chunk_interval})..."
+    if psql "$target" -c "
+      SELECT create_hypertable('${fqn}', '${col_name}',
+        chunk_time_interval => ${interval_arg},
+        migrate_data => true
+      );
+    " 2>&1; then
+      created=$((created + 1))
+    else
+      warn "  Failed to create hypertable ${fqn}"
+    fi
+  done <<< "$hypertable_data"
+
+  ok "Hypertable creation complete (${created} created, ${skipped} already existed)"
 }
 
 # ─── Write .env file ────────────────────────────────────────────────────────
@@ -979,6 +1131,8 @@ cmd_setup() {
   SKIP_SCHEMA=false
   SKIP_UPDATE_CHECK=false
   SKIP_VERIFY=false
+  DEFER_INDEXES=false
+  SKIP_HYPERTABLE=false
   DRY_RUN=false
   LIVESYNC_REPO="$DEFAULT_LIVESYNC_REPO"
   LIVESYNC_TAG="$DEFAULT_LIVESYNC_TAG"
@@ -997,9 +1151,11 @@ cmd_setup() {
       --env-file)         ENV_FILE="$2";        shift 2 ;;
       --skip-guc-config)  SKIP_GUC=true;        shift ;;
       --skip-publication) SKIP_PUB=true;        shift ;;
-      --skip-schema-sync)   SKIP_SCHEMA=true;       shift ;;
+      --skip-dump-restore|--skip-schema-sync) SKIP_SCHEMA=true; shift ;;
       --skip-update-check)  SKIP_UPDATE_CHECK=true;  shift ;;
       --skip-verify)        SKIP_VERIFY=true;        shift ;;
+      --defer-indexes)      DEFER_INDEXES=true;      shift ;;
+      --skip-hypertable-creation) SKIP_HYPERTABLE=true; shift ;;
       --dry-run)            DRY_RUN=true;            shift ;;
       -h|--help)            usage ;;
       *)                    die "Unknown option: $1" ;;
@@ -1101,13 +1257,34 @@ cmd_setup() {
 
   # Step 7: Schema dump & restore
   if [[ "$SKIP_SCHEMA" == "true" ]]; then
-    info "Skipping schema sync (--skip-schema-sync)"
+    info "Skipping schema dump/restore (--skip-dump-restore)"
     echo ""
   elif [[ "$DRY_RUN" == "true" ]]; then
-    info "[dry-run] Would dump schema(s) '${schemas_display}' from SOURCE and restore to TARGET"
+    if [[ "$DEFER_INDEXES" == "true" ]]; then
+      info "[dry-run] Would dump table structures only (deferring indexes/constraints)"
+    else
+      info "[dry-run] Would dump schema(s) '${schemas_display}' from SOURCE and restore to TARGET"
+    fi
+    echo ""
+  elif [[ "$DEFER_INDEXES" == "true" ]]; then
+    sync_schema_structure "$SOURCE" "$TARGET" "${SCHEMAS[@]}"
     echo ""
   else
     sync_schema "$SOURCE" "$TARGET" "${SCHEMAS[@]}"
+    echo ""
+  fi
+
+  # Step 7.5: Create hypertables on TARGET
+  if [[ "$SKIP_SCHEMA" == "true" || "$SKIP_HYPERTABLE" == "true" ]]; then
+    if [[ "$SKIP_HYPERTABLE" == "true" ]]; then
+      info "Skipping hypertable creation (--skip-hypertable-creation)"
+      echo ""
+    fi
+  elif [[ "$DRY_RUN" == "true" ]]; then
+    info "[dry-run] Would create hypertables on TARGET based on SOURCE configuration"
+    echo ""
+  else
+    create_hypertables_on_target "$SOURCE" "$TARGET" "${SCHEMAS[@]}"
     echo ""
   fi
 
@@ -1130,6 +1307,34 @@ cmd_setup() {
       echo ""
     else
       wait_and_verify "$TARGET" "$SUBSCRIPTION" "$SOURCE" "${SCHEMAS[@]}"
+    fi
+
+    # Step 10: Apply deferred indexes/constraints
+    if [[ "$DEFER_INDEXES" == "true" ]]; then
+      echo ""
+      info "=========================================="
+      info "  Post-Sync: Indexes & Constraints"
+      info "=========================================="
+      echo ""
+      info "Data sync is complete. You can now create indexes, constraints,"
+      info "and triggers on TARGET to match SOURCE."
+      echo ""
+      if [[ -t 0 ]]; then
+        local answer
+        read -rp "Apply indexes and constraints now? [Y/n] " answer
+        case "${answer:-Y}" in
+          [Yy]|[Yy][Ee][Ss]|"")
+            sync_schema_post_data "$SOURCE" "$TARGET" "${SCHEMAS[@]}"
+            ;;
+          *)
+            info "Skipped. Apply later with:"
+            info "  ./livesync.sh apply-indexes"
+            ;;
+        esac
+      else
+        info "Non-interactive terminal. Apply indexes later with:"
+        info "  ./livesync.sh apply-indexes"
+      fi
     fi
 
     ok "=========================================="
@@ -1227,6 +1432,125 @@ cmd_check_connectivity() {
     err "One or more databases are unreachable"
     return 1
   fi
+}
+
+# ─── Hypertable chunk helpers ──────────────────────────────────────────────
+
+# Check if a table is a hypertable on the given connection
+# Returns 0 (true) or 1 (false)
+is_hypertable() {
+  local connstr="$1" table="$2"
+  local schema="${table%%.*}"
+  local relname="${table#*.}"
+  local count
+  count=$(psql "$connstr" -tAX -c "
+    SELECT count(*) FROM timescaledb_information.hypertables
+    WHERE hypertable_schema = '${schema}' AND hypertable_name = '${relname}';
+  " 2>/dev/null) || count="0"
+  [[ "$count" -gt 0 ]]
+}
+
+# Get chunk info for a hypertable (pipe-delimited: chunk_fqn|range_start|range_end)
+get_chunk_info() {
+  local connstr="$1" table="$2"
+  local schema="${table%%.*}"
+  local relname="${table#*.}"
+
+  psql "$connstr" -tAX -F'|' -c "
+    SELECT chunk_schema || '.' || chunk_name,
+           range_start,
+           range_end
+    FROM timescaledb_information.chunks
+    WHERE hypertable_schema = '${schema}'
+      AND hypertable_name = '${relname}'
+    ORDER BY range_start;
+  "
+}
+
+# Compare chunks between SOURCE and TARGET, populate MISMATCHED_CHUNKS
+MISMATCHED_CHUNKS=()
+
+find_mismatched_chunks() {
+  local source="$1" target="$2" table="$3"
+  local do_checksum="${4:-false}" checksum_max_rows="${5:-1000000}"
+
+  MISMATCHED_CHUNKS=()
+
+  info "  Comparing chunks for hypertable ${table}..."
+
+  local chunks
+  chunks=$(get_chunk_info "$source" "$table")
+
+  if [[ -z "$chunks" ]]; then
+    warn "  No chunks found for ${table} on SOURCE"
+    return 0
+  fi
+
+  local total_chunks=0
+  local mismatched=0
+
+  while IFS='|' read -r chunk_fqn range_start range_end; do
+    [[ -z "$chunk_fqn" ]] && continue
+    total_chunks=$((total_chunks + 1))
+
+    local src_count tgt_count
+    src_count=$(get_row_count "$source" "$chunk_fqn" 2>/dev/null) || src_count="ERROR"
+    tgt_count=$(get_row_count "$target" "$chunk_fqn" 2>/dev/null) || tgt_count="ERROR"
+
+    local mismatch=false
+
+    if [[ "$src_count" == "ERROR" || "$tgt_count" == "ERROR" ]]; then
+      mismatch=true
+    elif [[ "$src_count" != "$tgt_count" ]]; then
+      mismatch=true
+    elif [[ "$do_checksum" == "true" && "$src_count" -gt 0 && "$src_count" -le "$checksum_max_rows" ]]; then
+      local src_cksum tgt_cksum
+      src_cksum=$(get_table_checksum "$source" "$chunk_fqn" 2>/dev/null) || src_cksum="ERROR"
+      tgt_cksum=$(get_table_checksum "$target" "$chunk_fqn" 2>/dev/null) || tgt_cksum="ERROR"
+      if [[ "$src_cksum" != "$tgt_cksum" ]]; then
+        mismatch=true
+      fi
+    fi
+
+    if [[ "$mismatch" == "true" ]]; then
+      MISMATCHED_CHUNKS+=("$chunk_fqn")
+      mismatched=$((mismatched + 1))
+      warn "    MISMATCH: ${chunk_fqn} (SOURCE: ${src_count}, TARGET: ${tgt_count})"
+    fi
+  done <<< "$chunks"
+
+  if [[ $mismatched -eq 0 ]]; then
+    ok "  All ${total_chunks} chunk(s) match for ${table}"
+  else
+    warn "  ${mismatched}/${total_chunks} chunk(s) mismatched for ${table}"
+  fi
+}
+
+# Drop mismatched chunks on TARGET and clean their livesync state
+reconcile_chunks() {
+  local target="$1" subscription="$2"
+  shift 2
+  local chunks=("$@")
+
+  info "Reconciling ${#chunks[@]} chunk(s) on TARGET..."
+
+  for chunk_fqn in "${chunks[@]}"; do
+    local chunk_schema="${chunk_fqn%%.*}"
+    local chunk_name="${chunk_fqn#*.}"
+
+    info "  Dropping chunk ${chunk_fqn} on TARGET..."
+    psql "$target" -c "DROP TABLE IF EXISTS ${chunk_fqn};" 2>&1 || warn "  Could not drop ${chunk_fqn}"
+
+    # Clean livesync state for this specific chunk
+    psql "$target" -tAX -c "
+      DELETE FROM _ts_live_sync.subscription_rel
+      WHERE subname = '${subscription}'
+        AND schemaname = '${chunk_schema}'
+        AND tablename = '${chunk_name}';
+    " 2>/dev/null || warn "  Could not clean state for ${chunk_fqn}"
+  done
+
+  ok "Chunk reconciliation complete (${#chunks[@]} chunk(s) dropped and state cleaned)"
 }
 
 # ─── Data verification ─────────────────────────────────────────────────────
@@ -1629,6 +1953,7 @@ cmd_reconcile() {
   local dry_run=false
   local no_restart=false
   local skip_confirm=false
+  local full_table=false
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -1637,6 +1962,7 @@ cmd_reconcile() {
       --checksum-max-rows)  checksum_max_rows="$2";    shift 2 ;;
       --table)              specific_tables+=("$2");   shift 2 ;;
       --all)                reconcile_all=true;         shift ;;
+      --full-table)         full_table=true;            shift ;;
       --dry-run)            dry_run=true;               shift ;;
       --no-restart)         no_restart=true;            shift ;;
       --yes|-y)             skip_confirm=true;          shift ;;
@@ -1714,30 +2040,90 @@ cmd_reconcile() {
     tables_to_reconcile=("${MISMATCHED_TABLES[@]}")
   fi
 
-  # Show plan
+  # Detect if SOURCE has TimescaleDB (for chunk-level reconcile)
+  local src_has_tsdb=false
+  local tsdb_check
+  tsdb_check=$(psql "$SOURCE" -tAX -c \
+    "SELECT count(*) FROM pg_extension WHERE extname = 'timescaledb';" 2>/dev/null) || tsdb_check="0"
+  if [[ "$tsdb_check" -gt 0 ]]; then
+    src_has_tsdb=true
+  fi
+
+  # Classify tables: split into regular tables and hypertable chunks
+  local regular_tables=()
+  local hypertable_tables=()         # hypertables that need chunk-level reconcile
+  local all_chunks_to_reconcile=()   # specific chunks to drop
+
   local table_count=${#tables_to_reconcile[@]}
-  info "Tables to reconcile (${table_count}):"
+  info "Analyzing ${table_count} table(s) to reconcile..."
+  echo ""
+
   for t in "${tables_to_reconcile[@]}"; do
     local src_rc tgt_rc
     src_rc=$(get_row_count "$SOURCE" "$t" 2>/dev/null) || src_rc="?"
     tgt_rc=$(get_row_count "$TARGET" "$t" 2>/dev/null) || tgt_rc="?"
-    echo "    ${t}  (SOURCE: ${src_rc} rows, TARGET: ${tgt_rc} rows)"
+
+    if [[ "$src_has_tsdb" == "true" && "$full_table" != "true" ]] && is_hypertable "$SOURCE" "$t"; then
+      info "  ${t}  (hypertable, SOURCE: ${src_rc}, TARGET: ${tgt_rc}) — drilling down to chunks..."
+      find_mismatched_chunks "$SOURCE" "$TARGET" "$t" "$do_checksum" "$checksum_max_rows"
+      if [[ ${#MISMATCHED_CHUNKS[@]} -gt 0 ]]; then
+        hypertable_tables+=("$t")
+        for c in "${MISMATCHED_CHUNKS[@]}"; do
+          all_chunks_to_reconcile+=("$c")
+        done
+      else
+        info "  ${t}  — all chunks match, skipping"
+      fi
+    else
+      info "  ${t}  (regular table, SOURCE: ${src_rc}, TARGET: ${tgt_rc})"
+      regular_tables+=("$t")
+    fi
   done
+  echo ""
+
+  # Check if there's anything to do
+  if [[ ${#regular_tables[@]} -eq 0 && ${#all_chunks_to_reconcile[@]} -eq 0 ]]; then
+    ok "No mismatches found at chunk level — nothing to reconcile"
+    return 0
+  fi
+
+  # Show plan
+  info "Reconcile plan:"
+  if [[ ${#regular_tables[@]} -gt 0 ]]; then
+    info "  Regular tables to truncate and re-sync: ${#regular_tables[@]}"
+    for t in "${regular_tables[@]}"; do
+      echo "    - ${t}"
+    done
+  fi
+  if [[ ${#all_chunks_to_reconcile[@]} -gt 0 ]]; then
+    info "  Hypertable chunks to drop and re-sync: ${#all_chunks_to_reconcile[@]}"
+    for c in "${all_chunks_to_reconcile[@]}"; do
+      echo "    - ${c}"
+    done
+  fi
   echo ""
 
   # Dry-run exit
   if [[ "$dry_run" == "true" ]]; then
     info "[dry-run] Would stop livesync container"
-    info "[dry-run] Would clean livesync internal state for ${table_count} table(s) on TARGET"
-    info "[dry-run] Would truncate ${table_count} table(s) on TARGET"
-    info "[dry-run] Would restart livesync container (re-copies only the cleaned tables)"
+    if [[ ${#regular_tables[@]} -gt 0 ]]; then
+      info "[dry-run] Would clean state and truncate ${#regular_tables[@]} regular table(s)"
+    fi
+    if [[ ${#all_chunks_to_reconcile[@]} -gt 0 ]]; then
+      info "[dry-run] Would drop ${#all_chunks_to_reconcile[@]} chunk(s) and clean their state"
+    fi
+    info "[dry-run] Would restart livesync container"
     return 0
   fi
 
   # Confirmation
   if [[ "$skip_confirm" != "true" ]]; then
-    printf "%b" "${YELLOW}This will clean livesync state for ${table_count} table(s), TRUNCATE them on TARGET, and restart livesync.${NC}\n"
-    printf "%b" "${YELLOW}Livesync will re-copy only the affected table(s). Other tables remain untouched.${NC}\n"
+    if [[ ${#all_chunks_to_reconcile[@]} -gt 0 ]]; then
+      printf "%b" "${YELLOW}This will DROP ${#all_chunks_to_reconcile[@]} chunk(s) and TRUNCATE ${#regular_tables[@]} regular table(s) on TARGET.${NC}\n"
+    else
+      printf "%b" "${YELLOW}This will TRUNCATE ${#regular_tables[@]} table(s) on TARGET and restart livesync.${NC}\n"
+    fi
+    printf "%b" "${YELLOW}Livesync will re-copy only the affected data. Other tables/chunks remain untouched.${NC}\n"
     read -rp "Continue? (y/N) " confirm
     if [[ ! "$confirm" =~ ^[Yy] ]]; then
       info "Aborted"
@@ -1747,32 +2133,32 @@ cmd_reconcile() {
   echo ""
 
   # Step 1: Stop livesync container
-  local was_running=false
-  if docker ps -q -f "name=${CONTAINER_NAME}" 2>/dev/null | grep -q .; then
-    was_running=true
-  fi
   stop_container
   echo ""
 
-  # Step 2: Clean livesync internal state for the specific tables on TARGET
-  clean_livesync_state "$TARGET" "$SUBSCRIPTION" "${tables_to_reconcile[@]}"
-  echo ""
-
-  # Step 3: Truncate mismatched tables on TARGET
-  if ! truncate_tables "$TARGET" "${tables_to_reconcile[@]}"; then
-    err "Failed to truncate tables on TARGET."
-    err "This may be due to foreign key constraints. Try using --all to reconcile all tables,"
-    err "or include the referencing tables with --table."
-    return 1
+  # Step 2: Reconcile regular tables (existing behavior)
+  if [[ ${#regular_tables[@]} -gt 0 ]]; then
+    clean_livesync_state "$TARGET" "$SUBSCRIPTION" "${regular_tables[@]}"
+    if ! truncate_tables "$TARGET" "${regular_tables[@]}"; then
+      err "Failed to truncate tables on TARGET."
+      err "This may be due to foreign key constraints. Try using --all to reconcile all tables,"
+      err "or include the referencing tables with --table."
+      return 1
+    fi
+    ok "Regular tables truncated successfully"
+    echo ""
   fi
-  ok "Tables truncated successfully"
-  echo ""
+
+  # Step 3: Reconcile hypertable chunks (drop + clean state)
+  if [[ ${#all_chunks_to_reconcile[@]} -gt 0 ]]; then
+    reconcile_chunks "$TARGET" "$SUBSCRIPTION" "${all_chunks_to_reconcile[@]}"
+    echo ""
+  fi
 
   # Step 4: Restart livesync container
-  # It reconnects to the existing replication slot and re-copies only the tables
-  # whose state was cleared in step 2. Other tables continue streaming normally.
+  local total_affected=$(( ${#regular_tables[@]} + ${#all_chunks_to_reconcile[@]} ))
   if [[ "$no_restart" != "true" ]]; then
-    info "Restarting livesync container (will re-copy ${table_count} table(s))..."
+    info "Restarting livesync container (will re-sync ${total_affected} table(s)/chunk(s))..."
     start_container "$LIVESYNC_IMAGE" "$PUBLICATION" "$SUBSCRIPTION" "$SOURCE" "$TARGET"
     echo ""
 
@@ -1810,6 +2196,31 @@ cmd_update_check() {
   fi
 
   check_image_updates
+}
+
+# ─── Command: apply-indexes ────────────────────────────────────────────────
+cmd_apply_indexes() {
+  local env_file="$DEFAULT_ENV_FILE"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --env-file) env_file="$2"; shift 2 ;;
+      -h|--help)  usage ;;
+      *)          die "Unknown option: $1" ;;
+    esac
+  done
+
+  load_env_file "$env_file"
+
+  local dump_file="${DUMP_DIR}/schemas-post-data.sql"
+  if [[ -f "$dump_file" ]]; then
+    info "Applying cached post-data DDL from ${dump_file}..."
+    psql "$TARGET" -v ON_ERROR_STOP=0 -f "$dump_file"
+    ok "Indexes, constraints, and triggers applied to TARGET"
+  else
+    info "No cached post-data dump found. Dumping from SOURCE and applying..."
+    sync_schema_post_data "$SOURCE" "$TARGET" "${SCHEMAS[@]}"
+  fi
 }
 
 # ─── Command: cleanup ──────────────────────────────────────────────────────
@@ -1960,6 +2371,7 @@ main() {
     check-connectivity)  cmd_check_connectivity "$@" ;;
     verify)              cmd_verify "$@" ;;
     reconcile)           cmd_reconcile "$@" ;;
+    apply-indexes)       cmd_apply_indexes "$@" ;;
     cleanup)             cmd_cleanup "$@" ;;
     update-check)   cmd_update_check "$@" ;;
     -h|--help|help) usage ;;
