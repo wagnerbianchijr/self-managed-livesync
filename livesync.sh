@@ -1466,7 +1466,10 @@ get_chunk_info() {
   "
 }
 
-# Compare chunks between SOURCE and TARGET, populate MISMATCHED_CHUNKS
+# Compare chunks between SOURCE and TARGET by time range, populate MISMATCHED_CHUNKS.
+# Chunk names are auto-generated (_hyper_N_M_chunk) and will differ between SOURCE
+# and TARGET, so we match chunks by their range_start|range_end instead of by name.
+# MISMATCHED_CHUNKS stores TARGET chunk names (since that's where we drop/clean).
 MISMATCHED_CHUNKS=()
 
 find_mismatched_chunks() {
@@ -1477,24 +1480,45 @@ find_mismatched_chunks() {
 
   info "  Comparing chunks for hypertable ${table}..."
 
-  local chunks
-  chunks=$(get_chunk_info "$source" "$table")
+  # Get chunks from both sides
+  local src_chunks tgt_chunks
+  src_chunks=$(get_chunk_info "$source" "$table")
+  tgt_chunks=$(get_chunk_info "$target" "$table")
 
-  if [[ -z "$chunks" ]]; then
+  if [[ -z "$src_chunks" ]]; then
     warn "  No chunks found for ${table} on SOURCE"
     return 0
   fi
 
+  # Build an associative array of TARGET chunks keyed by range_start|range_end
+  # Value is the TARGET chunk fqn
+  declare -A tgt_chunk_map
+  while IFS='|' read -r tgt_fqn tgt_start tgt_end; do
+    [[ -z "$tgt_fqn" ]] && continue
+    tgt_chunk_map["${tgt_start}|${tgt_end}"]="$tgt_fqn"
+  done <<< "$tgt_chunks"
+
   local total_chunks=0
   local mismatched=0
 
-  while IFS='|' read -r chunk_fqn range_start range_end; do
-    [[ -z "$chunk_fqn" ]] && continue
+  while IFS='|' read -r src_fqn range_start range_end; do
+    [[ -z "$src_fqn" ]] && continue
     total_chunks=$((total_chunks + 1))
 
+    local range_key="${range_start}|${range_end}"
+    local tgt_fqn="${tgt_chunk_map[$range_key]:-}"
+
+    if [[ -z "$tgt_fqn" ]]; then
+      # Chunk exists on SOURCE but not on TARGET — it's missing
+      MISMATCHED_CHUNKS+=("MISSING:${src_fqn}")
+      mismatched=$((mismatched + 1))
+      warn "    MISSING on TARGET: ${src_fqn} (range: ${range_start} .. ${range_end})"
+      continue
+    fi
+
     local src_count tgt_count
-    src_count=$(get_row_count "$source" "$chunk_fqn" 2>/dev/null) || src_count="ERROR"
-    tgt_count=$(get_row_count "$target" "$chunk_fqn" 2>/dev/null) || tgt_count="ERROR"
+    src_count=$(get_row_count "$source" "$src_fqn" 2>/dev/null) || src_count="ERROR"
+    tgt_count=$(get_row_count "$target" "$tgt_fqn" 2>/dev/null) || tgt_count="ERROR"
 
     local mismatch=false
 
@@ -1504,19 +1528,19 @@ find_mismatched_chunks() {
       mismatch=true
     elif [[ "$do_checksum" == "true" && "$src_count" -gt 0 && "$src_count" -le "$checksum_max_rows" ]]; then
       local src_cksum tgt_cksum
-      src_cksum=$(get_table_checksum "$source" "$chunk_fqn" 2>/dev/null) || src_cksum="ERROR"
-      tgt_cksum=$(get_table_checksum "$target" "$chunk_fqn" 2>/dev/null) || tgt_cksum="ERROR"
+      src_cksum=$(get_table_checksum "$source" "$src_fqn" 2>/dev/null) || src_cksum="ERROR"
+      tgt_cksum=$(get_table_checksum "$target" "$tgt_fqn" 2>/dev/null) || tgt_cksum="ERROR"
       if [[ "$src_cksum" != "$tgt_cksum" ]]; then
         mismatch=true
       fi
     fi
 
     if [[ "$mismatch" == "true" ]]; then
-      MISMATCHED_CHUNKS+=("$chunk_fqn")
+      MISMATCHED_CHUNKS+=("$tgt_fqn")
       mismatched=$((mismatched + 1))
-      warn "    MISMATCH: ${chunk_fqn} (SOURCE: ${src_count}, TARGET: ${tgt_count})"
+      warn "    MISMATCH: SOURCE ${src_fqn} (${src_count}) vs TARGET ${tgt_fqn} (${tgt_count})"
     fi
-  done <<< "$chunks"
+  done <<< "$src_chunks"
 
   if [[ $mismatched -eq 0 ]]; then
     ok "  All ${total_chunks} chunk(s) match for ${table}"
@@ -1525,15 +1549,28 @@ find_mismatched_chunks() {
   fi
 }
 
-# Drop mismatched chunks on TARGET and clean their livesync state
+# Drop mismatched chunks on TARGET and clean their livesync state.
+# Entries prefixed with "MISSING:" are chunks that exist on SOURCE but not
+# TARGET — nothing to drop, livesync will re-create them on restart.
 reconcile_chunks() {
   local target="$1" subscription="$2"
   shift 2
   local chunks=("$@")
 
+  local dropped=0 missing=0
+
   info "Reconciling ${#chunks[@]} chunk(s) on TARGET..."
 
-  for chunk_fqn in "${chunks[@]}"; do
+  for entry in "${chunks[@]}"; do
+    if [[ "$entry" == MISSING:* ]]; then
+      # Chunk exists on SOURCE but not TARGET — nothing to drop
+      local src_name="${entry#MISSING:}"
+      info "  ${src_name} — missing on TARGET (livesync will re-copy on restart)"
+      missing=$((missing + 1))
+      continue
+    fi
+
+    local chunk_fqn="$entry"
     local chunk_schema="${chunk_fqn%%.*}"
     local chunk_name="${chunk_fqn#*.}"
 
@@ -1547,9 +1584,10 @@ reconcile_chunks() {
         AND schemaname = '${chunk_schema}'
         AND tablename = '${chunk_name}';
     " 2>/dev/null || warn "  Could not clean state for ${chunk_fqn}"
+    dropped=$((dropped + 1))
   done
 
-  ok "Chunk reconciliation complete (${#chunks[@]} chunk(s) dropped and state cleaned)"
+  ok "Chunk reconciliation complete (${dropped} dropped, ${missing} missing — livesync will re-sync)"
 }
 
 # ─── Data verification ─────────────────────────────────────────────────────
