@@ -963,8 +963,7 @@ create_hypertables_on_target() {
     info "  Creating hypertable ${fqn} (column: ${col_name}, interval: ${chunk_interval})..."
     if psql "$target" -c "
       SELECT create_hypertable('${fqn}', '${col_name}',
-        chunk_time_interval => ${interval_arg},
-        migrate_data => true
+        chunk_time_interval => ${interval_arg}
       );
     " 2>&1; then
       created=$((created + 1))
