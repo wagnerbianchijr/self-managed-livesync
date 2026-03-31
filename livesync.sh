@@ -204,7 +204,7 @@ check_image_updates() {
     echo ""
     if [[ -t 0 ]]; then
       local answer
-      read -rp "$(echo -e "${CYAN}[INFO]${NC}  Use latest image versions? [Y/n] ")" answer
+      read -rp "$(echo -e "[$(_ts)] ${CYAN}[INFO]${NC}  Use latest image versions? [Y/n] ")" answer
       case "${answer:-Y}" in
         [Yy]|[Yy][Ee][Ss]|"")
           if [[ -n "${latest_ls_tag:-}" ]]; then
@@ -1118,13 +1118,11 @@ load_env_file() {
 pull_images() {
   local livesync_image="$1" pg_image="$2"
 
-  info "Pulling Postgres helper image: ${pg_image}..."
-  docker pull "$pg_image"
+  info "Pulling Docker images..."
+  docker pull "$pg_image" > /dev/null 2>&1
+  docker pull "$livesync_image" > /dev/null 2>&1
 
-  info "Pulling Live-Sync image: ${livesync_image}..."
-  docker pull "$livesync_image"
-
-  ok "All images pulled"
+  ok "Images pulled (${pg_image}, ${livesync_image##*:})"
 }
 
 start_container() {
