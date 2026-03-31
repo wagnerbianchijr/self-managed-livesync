@@ -803,7 +803,7 @@ configure_source_gucs() {
 
   info "Configuring SOURCE database GUCs for logical replication..."
 
-  psql "$source" <<'SQL'
+  psql "$source" > /dev/null <<'SQL'
 ALTER SYSTEM SET wal_level = 'logical';
 ALTER SYSTEM SET max_wal_senders = 10;
 ALTER SYSTEM SET wal_sender_timeout = 0;
@@ -817,12 +817,12 @@ SQL
   read -rp "Press ENTER after PostgreSQL has been restarted (or Ctrl+C to abort)..."
 
   info "Verifying GUC values..."
-  psql "$source" -c "SHOW wal_level;"
-  psql "$source" -c "SHOW max_wal_senders;"
-  psql "$source" -c "SHOW max_replication_slots;"
-  psql "$source" -c "SHOW wal_sender_timeout;"
-
-  ok "SOURCE GUCs configured"
+  local wal_level max_senders max_slots wal_timeout
+  wal_level=$(psql "$source" -tAX -c "SHOW wal_level;")
+  max_senders=$(psql "$source" -tAX -c "SHOW max_wal_senders;")
+  max_slots=$(psql "$source" -tAX -c "SHOW max_replication_slots;")
+  wal_timeout=$(psql "$source" -tAX -c "SHOW wal_sender_timeout;")
+  ok "wal_level=${wal_level}, max_wal_senders=${max_senders}, max_replication_slots=${max_slots}, wal_sender_timeout=${wal_timeout}"
 }
 
 # ─── Publication ─────────────────────────────────────────────────────────────
@@ -839,12 +839,14 @@ create_publication() {
 
   info "Creating publication '${pub_name}' for schema(s) '${schema_list}' on SOURCE..."
 
-  psql "$source" -c "CREATE PUBLICATION ${pub_name} FOR TABLES IN SCHEMA ${schema_list};"
+  psql "$source" -c "CREATE PUBLICATION ${pub_name} FOR TABLES IN SCHEMA ${schema_list};" > /dev/null
 
-  info "Validating publication..."
-  psql "$source" -c "\\dRp+ ${pub_name}"
-
-  ok "Publication '${pub_name}' created"
+  # Validate: count tables in the publication
+  local pub_tables
+  pub_tables=$(psql "$source" -tAX -c "
+    SELECT count(*) FROM pg_publication_tables WHERE pubname = '${pub_name}';
+  ") || pub_tables="?"
+  ok "Publication '${pub_name}' created (${pub_tables} table(s) in schema(s): ${schema_list})"
 }
 
 # ─── Schema dump & restore ───────────────────────────────────────────────────
@@ -884,7 +886,7 @@ sync_schema_structure() {
   ok "Table structures dumped to ${dump_file}"
 
   info "Restoring table structures to TARGET..."
-  psql "$target" -v ON_ERROR_STOP=0 -f "$dump_file"
+  psql "$target" -v ON_ERROR_STOP=0 -f "$dump_file" > /dev/null 2>&1
 
   ok "Table structures restored to TARGET"
 }
@@ -929,21 +931,17 @@ sync_schema_post_data() {
   local restore_output restore_exit
   restore_output=$(psql "$target" -v ON_ERROR_STOP=0 -f "$dump_file" 2>&1) && restore_exit=0 || restore_exit=$?
 
-  # Filter known-harmless errors, show the rest
-  local filtered
-  filtered=$(echo "$restore_output" | grep -v -E \
-    "already exists|multiple primary keys|duplicate key value" || true)
-
-  if [[ -n "$filtered" ]]; then
-    echo "$filtered"
-  fi
-
-  # Count suppressed vs genuine errors
+  # Count suppressed (harmless) vs genuine errors — suppress all non-error noise
   local suppressed genuine
   suppressed=$(echo "$restore_output" | grep -cE "already exists|multiple primary keys|duplicate key value" || true)
   genuine=$(echo "$restore_output" | grep -ciE "^psql:.*ERROR:" || true)
   genuine=$((genuine - suppressed))
   [[ $genuine -lt 0 ]] && genuine=0
+
+  # Only show genuine errors
+  if [[ $genuine -gt 0 ]]; then
+    echo "$restore_output" | grep -E "^psql:.*ERROR:" | grep -v -E "already exists|multiple primary keys|duplicate key value" || true
+  fi
 
   if [[ $suppressed -gt 0 ]]; then
     info "Skipped ${suppressed} object(s) that already exist on TARGET (harmless)"
@@ -1049,12 +1047,12 @@ create_hypertables_on_target() {
       interval_arg="INTERVAL '${chunk_interval}'"
     fi
 
-    info "  Creating hypertable ${fqn} (column: ${col_name}, interval: ${chunk_interval})..."
     if psql "$target" -c "
       SELECT create_hypertable('${fqn}', '${col_name}',
         chunk_time_interval => ${interval_arg}
       );
-    " 2>&1; then
+    " > /dev/null 2>&1; then
+      ok "  Created hypertable ${fqn} (column: ${col_name}, interval: ${chunk_interval})"
       created=$((created + 1))
     else
       warn "  Failed to create hypertable ${fqn}"
