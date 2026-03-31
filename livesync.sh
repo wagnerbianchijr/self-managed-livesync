@@ -1597,8 +1597,9 @@ find_mismatched_chunks() {
     local tgt_fqn="${tgt_chunk_map[$range_key]:-}"
 
     if [[ -z "$tgt_fqn" ]]; then
-      # Chunk exists on SOURCE but not on TARGET — it's missing
-      MISMATCHED_CHUNKS+=("MISSING:${src_fqn}")
+      # Chunk exists on SOURCE but not on TARGET — it's missing.
+      # Encode the table, range, and source chunk name so reconcile can create it.
+      MISMATCHED_CHUNKS+=("MISSING:${table}|${range_start}|${range_end}|${src_fqn}")
       mismatched=$((mismatched + 1))
       warn "    MISSING on TARGET: ${src_fqn} (range: ${range_start} .. ${range_end})"
       continue
@@ -1637,24 +1638,126 @@ find_mismatched_chunks() {
   fi
 }
 
+# Create a missing chunk on TARGET so livesync can discover and sync it.
+# Uses the SOURCE chunk's range boundaries to create an identical (empty) chunk.
+# Usage: create_missing_chunk SOURCE TARGET "ht_schema.ht_name" "range_start" "range_end"
+create_missing_chunk() {
+  local source="$1" target="$2" table="$3" range_start="$4" range_end="$5"
+  local ht_schema="${table%%.*}"
+  local ht_name="${table#*.}"
+
+  # Get the dimension column name and internal range values from SOURCE
+  local dim_info
+  dim_info=$(psql "$source" -tAX -F'|' -c "
+    SELECT d.column_name, ds.range_start, ds.range_end
+    FROM _timescaledb_catalog.hypertable ht
+    JOIN _timescaledb_catalog.dimension d ON d.hypertable_id = ht.id
+    JOIN _timescaledb_catalog.dimension_slice ds ON ds.dimension_id = d.id
+    JOIN _timescaledb_catalog.chunk_constraint cc ON cc.dimension_slice_id = ds.id
+    JOIN _timescaledb_catalog.chunk c ON c.id = cc.chunk_id
+    WHERE ht.schema_name = '${ht_schema}' AND ht.table_name = '${ht_name}'
+      AND d.num_slices IS NULL  -- time dimension (not space)
+    ORDER BY ds.range_start
+    LIMIT 1;
+  " 2>/dev/null) || true
+
+  # We need the column name from any chunk; get range from specific range
+  local col_name
+  col_name=$(echo "$dim_info" | head -1 | cut -d'|' -f1)
+
+  if [[ -z "$col_name" ]]; then
+    warn "  Could not determine dimension column — cannot create chunk"
+    return 1
+  fi
+
+  # Get internal range values for the specific missing range from SOURCE
+  local internal_range
+  internal_range=$(psql "$source" -tAX -F'|' -c "
+    SELECT ds.range_start, ds.range_end
+    FROM _timescaledb_catalog.hypertable ht
+    JOIN _timescaledb_catalog.dimension d ON d.hypertable_id = ht.id
+    JOIN _timescaledb_catalog.dimension_slice ds ON ds.dimension_id = d.id
+    JOIN _timescaledb_catalog.chunk_constraint cc ON cc.dimension_slice_id = ds.id
+    JOIN _timescaledb_catalog.chunk c ON c.id = cc.chunk_id
+    WHERE ht.schema_name = '${ht_schema}' AND ht.table_name = '${ht_name}'
+      AND c.schema_name || '.' || c.table_name IN (
+        SELECT chunk_schema || '.' || chunk_name
+        FROM timescaledb_information.chunks
+        WHERE hypertable_schema = '${ht_schema}' AND hypertable_name = '${ht_name}'
+          AND range_start::text = '${range_start}' AND range_end::text = '${range_end}'
+      )
+    LIMIT 1;
+  " 2>/dev/null) || true
+
+  if [[ -z "$internal_range" ]]; then
+    warn "  Could not get internal range values — cannot create chunk"
+    return 1
+  fi
+
+  local int_start int_end
+  int_start=$(echo "$internal_range" | cut -d'|' -f1)
+  int_end=$(echo "$internal_range" | cut -d'|' -f2)
+
+  info "  Creating empty chunk on TARGET for range ${range_start} .. ${range_end}..."
+  local create_result
+  if create_result=$(psql "$target" -tAX -c "
+    SELECT (c).schema_name || '.' || (c).table_name
+    FROM (
+      SELECT _timescaledb_functions.create_chunk(
+        '${ht_schema}.${ht_name}'::regclass,
+        jsonb_build_object('${col_name}', jsonb_build_array(${int_start}, ${int_end}))
+      ) AS c
+    ) sub;
+  " 2>&1); then
+    ok "  Created chunk: ${create_result}"
+    echo "$create_result"
+    return 0
+  else
+    warn "  create_chunk failed: ${create_result}"
+    return 1
+  fi
+}
+
 # Drop mismatched chunks on TARGET and clean their livesync state.
-# Entries prefixed with "MISSING:" are chunks that exist on SOURCE but not
-# TARGET — nothing to drop, livesync will re-create them on restart.
+# Entries prefixed with "MISSING:" encode table|range_start|range_end|src_chunk_fqn.
+# For MISSING chunks, we create the empty chunk on TARGET first so livesync can sync it.
 reconcile_chunks() {
-  local target="$1" subscription="$2"
-  shift 2
+  local source="$1" target="$2" subscription="$3"
+  shift 3
   local chunks=("$@")
 
-  local dropped=0 missing=0
+  local dropped=0 created=0
 
   info "Reconciling ${#chunks[@]} chunk(s) on TARGET..."
 
   for entry in "${chunks[@]}"; do
     if [[ "$entry" == MISSING:* ]]; then
-      # Chunk exists on SOURCE but not TARGET — nothing to drop
-      local src_name="${entry#MISSING:}"
-      info "  ${src_name} — missing on TARGET (livesync will re-copy on restart)"
-      missing=$((missing + 1))
+      # Parse: MISSING:ht_schema.ht_name|range_start|range_end|src_chunk_fqn
+      local payload="${entry#MISSING:}"
+      local ht_table="${payload%%|*}";  payload="${payload#*|}"
+      local range_start="${payload%%|*}"; payload="${payload#*|}"
+      local range_end="${payload%%|*}";   payload="${payload#*|}"
+      local src_fqn="$payload"
+
+      info "  ${src_fqn} — missing on TARGET, creating empty chunk..."
+
+      local new_chunk
+      new_chunk=$(create_missing_chunk "$source" "$target" "$ht_table" "$range_start" "$range_end") || true
+
+      if [[ -n "$new_chunk" ]]; then
+        # Clean subscription_rel for the new chunk so livesync syncs it
+        local new_schema="${new_chunk%%.*}"
+        local new_name="${new_chunk#*.}"
+        psql "$target" -tAX -c "
+          DELETE FROM _ts_live_sync.subscription_rel
+          WHERE subname = '${subscription}'
+            AND schemaname = '${new_schema}'
+            AND tablename = '${new_name}';
+        " 2>/dev/null || true
+        created=$((created + 1))
+      else
+        warn "  Could not create chunk for ${src_fqn} — may need full-table reconcile (--full-table)"
+      fi
       continue
     fi
 
@@ -1675,7 +1778,7 @@ reconcile_chunks() {
     dropped=$((dropped + 1))
   done
 
-  ok "Chunk reconciliation complete (${dropped} dropped, ${missing} missing — livesync will re-sync)"
+  ok "Chunk reconciliation complete (${dropped} dropped, ${created} created — livesync will re-sync)"
 }
 
 # ─── Data verification ─────────────────────────────────────────────────────
@@ -2200,29 +2303,10 @@ cmd_reconcile() {
       info "  ${t}  (hypertable, SOURCE: ${src_rc}, TARGET: ${tgt_rc}) — drilling down to chunks..."
       find_mismatched_chunks "$SOURCE" "$TARGET" "$t" "$do_checksum" "$checksum_max_rows"
       if [[ ${#MISMATCHED_CHUNKS[@]} -gt 0 ]]; then
-        # Check if any chunks are MISSING on TARGET (not just mismatched).
-        # Livesync discovers chunks from TARGET's catalog, so it can't sync
-        # a chunk that doesn't exist on TARGET. For MISSING chunks, fall back
-        # to full-table reconcile for the parent hypertable.
-        local has_missing=false
-        local target_only_chunks=()
+        hypertable_tables+=("$t")
         for c in "${MISMATCHED_CHUNKS[@]}"; do
-          if [[ "$c" == MISSING:* ]]; then
-            has_missing=true
-          else
-            target_only_chunks+=("$c")
-          fi
+          all_chunks_to_reconcile+=("$c")
         done
-
-        if [[ "$has_missing" == "true" ]]; then
-          warn "  ${t} has chunks MISSING on TARGET — falling back to full-table reconcile"
-          regular_tables+=("$t")
-        elif [[ ${#target_only_chunks[@]} -gt 0 ]]; then
-          hypertable_tables+=("$t")
-          for c in "${target_only_chunks[@]}"; do
-            all_chunks_to_reconcile+=("$c")
-          done
-        fi
       else
         info "  ${t}  — all chunks match, skipping"
       fi
@@ -2303,7 +2387,7 @@ cmd_reconcile() {
 
   # Step 3: Reconcile hypertable chunks (drop + clean state)
   if [[ ${#all_chunks_to_reconcile[@]} -gt 0 ]]; then
-    reconcile_chunks "$TARGET" "$SUBSCRIPTION" "${all_chunks_to_reconcile[@]}"
+    reconcile_chunks "$SOURCE" "$TARGET" "$SUBSCRIPTION" "${all_chunks_to_reconcile[@]}"
     echo ""
   fi
 
