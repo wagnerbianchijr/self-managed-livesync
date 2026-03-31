@@ -1762,19 +1762,18 @@ reconcile_chunks() {
     fi
 
     local chunk_fqn="$entry"
-    local chunk_schema="${chunk_fqn%%.*}"
-    local chunk_name="${chunk_fqn#*.}"
 
-    info "  Dropping chunk ${chunk_fqn} on TARGET..."
-    psql "$target" -c "DROP TABLE IF EXISTS ${chunk_fqn};" 2>&1 || warn "  Could not drop ${chunk_fqn}"
+    info "  Truncating chunk ${chunk_fqn} on TARGET..."
+    psql "$target" -c "TRUNCATE ${chunk_fqn};" 2>&1 || warn "  Could not truncate ${chunk_fqn}"
 
-    # Clean livesync state for this specific chunk
-    psql "$target" -tAX -c "
+    # Clean livesync state using OID (subscription_rel uses rrelid, not schema/table name)
+    local deleted
+    deleted=$(psql "$target" -tAX -c "
       DELETE FROM _ts_live_sync.subscription_rel
       WHERE subname = '${subscription}'
-        AND schemaname = '${chunk_schema}'
-        AND tablename = '${chunk_name}';
-    " 2>/dev/null || warn "  Could not clean state for ${chunk_fqn}"
+        AND rrelid = '${chunk_fqn}'::regclass;
+    " 2>/dev/null) || warn "  Could not clean state for ${chunk_fqn}"
+    info "  Cleaned ${deleted:-0} subscription_rel entry for ${chunk_fqn}"
     dropped=$((dropped + 1))
   done
 
