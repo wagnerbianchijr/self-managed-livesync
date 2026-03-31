@@ -22,10 +22,12 @@ This single-file Bash script handles the full lifecycle: prerequisite installati
   - [check-connectivity](#check-connectivity)
   - [verify](#verify)
   - [reconcile](#reconcile)
+  - [apply-indexes](#apply-indexes)
   - [cleanup](#cleanup)
   - [update-check](#update-check)
 - [Global Options](#global-options)
 - [Setup Flow](#setup-flow)
+- [Hypertable Support](#hypertable-support)
 - [Multiple Schemas](#multiple-schemas)
 - [Dry Run Mode](#dry-run-mode)
 - [Data Verification](#data-verification)
@@ -47,11 +49,13 @@ This single-file Bash script handles the full lifecycle: prerequisite installati
 2. Checks for newer Docker image versions on Docker Hub
 3. Configures SOURCE database GUCs for logical replication
 4. Creates a publication on SOURCE for the specified schema(s)
-5. Dumps the schema from SOURCE and restores it on TARGET
-6. Starts the live-sync container to replicate data
-7. Waits for initial sync and automatically verifies data consistency
-8. Reconciles data mismatches by surgically re-syncing only affected tables
-9. Cleans up everything (container, state, schemas, publication) for a fresh start
+5. Dumps the schema from SOURCE and restores it on TARGET (with optional deferred indexes)
+6. Detects hypertables on SOURCE and creates them on TARGET (empty, before data sync)
+7. Checks TimescaleDB version compatibility between SOURCE and TARGET
+8. Starts the live-sync container to replicate data
+9. Waits for initial sync and automatically verifies data consistency
+10. Reconciles data mismatches surgically — **chunk-level** for hypertables, table-level for regular tables
+11. Cleans up everything (container, state, schemas, publication) for a fresh start
 
 ---
 
@@ -154,14 +158,16 @@ Full setup: prerequisites check, GUC configuration, publication creation, schema
 |--------|---------|-------------|
 | `--publication <name>` | `tiger_livesync_pub` | Publication name on SOURCE |
 | `--subscription <name>` | `tiger_livesync_sub` | Subscription name on TARGET |
-| `--livesync-image <image>` | `timescale/live-sync:v0.13.0` | Live-sync Docker image |
+| `--livesync-image <image>` | `timescale/live-sync:v0.13.4` | Live-sync Docker image |
 | `--pg-image <image>` | `postgres:18-alpine` | Postgres helper image (for connectivity tests) |
 | `--env-file <path>` | `~/.live-sync.env` | Path to environment file |
 | `--skip-guc-config` | | Skip SOURCE GUC configuration |
 | `--skip-publication` | | Skip publication creation |
-| `--skip-schema-sync` | | Skip schema dump/restore |
+| `--skip-dump-restore` | | Skip schema dump/restore (alias: `--skip-schema-sync`) |
 | `--skip-update-check` | | Skip Docker image version check |
 | `--skip-verify` | | Skip automatic data verification after sync |
+| `--skip-hypertable-creation` | | Skip automatic hypertable creation on TARGET |
+| `--defer-indexes` | | Defer secondary indexes and FK constraints until after data sync |
 | `--dry-run` | | Validate everything without making changes |
 
 **Example with all skip flags (re-running after partial setup):**
@@ -373,6 +379,7 @@ Fix data mismatches between SOURCE and TARGET by surgically re-syncing only the 
 | `--checksum-max-rows <n>` | `1000000` | Skip checksum for tables exceeding n rows |
 | `--table <schema.table>` | | Reconcile specific table(s) — can be repeated |
 | `--all` | | Reconcile all tables (skips the verification step) |
+| `--full-table` | | Force full-table reconcile even for hypertables (default: chunk-level) |
 | `--dry-run` | | Show what would happen without making changes |
 | `--no-restart` | | Skip container stop/start |
 | `--yes`, `-y` | | Skip confirmation prompt |
@@ -380,16 +387,28 @@ Fix data mismatches between SOURCE and TARGET by surgically re-syncing only the 
 
 > **Note:** `--table` and `--all` are mutually exclusive.
 
-**How it works:**
+**How it works — regular tables:**
 
 1. **Detect mismatches** — runs `verify` to find tables with row count or checksum differences (or uses `--table`/`--all` to skip this step)
 2. **Stop the livesync container** — pauses replication (the replication slot on SOURCE keeps tracking WAL changes)
-3. **Clean livesync internal state** — deletes only the affected table rows from `_ts_live_sync.subscription_rel` on TARGET. For hypertables, all associated chunk rows are also removed (matched via `parent_rrelid`)
+3. **Clean livesync internal state** — deletes the affected table rows from `_ts_live_sync.subscription_rel` on TARGET
 4. **Truncate mismatched tables** on TARGET — clears the inconsistent data
-5. **Restart the livesync container** — reconnects to the existing replication slot at its current LSN, detects the missing state for the cleaned tables, and re-copies only those tables
+5. **Restart the livesync container** — reconnects to the existing replication slot, detects the missing state, and re-copies only those tables
 6. **Wait and verify** — polls sync progress and runs automatic data verification once complete
 
-This surgical approach avoids re-syncing tables that are already consistent. The replication slot is preserved, so livesync resumes streaming for untouched tables without any data loss.
+**How it works — hypertables (chunk-level reconcile):**
+
+For TimescaleDB hypertables, reconcile drills down to individual chunks to minimize data re-sync:
+
+1. **Match chunks by time range** — chunk names differ between SOURCE and TARGET (`_hyper_1_2_chunk` vs `_hyper_24_112615_chunk`), so chunks are matched by their `range_start`/`range_end`, not by name
+2. **Compare each chunk** — row counts (and optionally checksums) are compared per-chunk
+3. **For mismatched chunks:** TRUNCATE the TARGET chunk and reset its `subscription_rel` state to `'i'` (using the SOURCE chunk name, which is what livesync stores)
+4. **For missing chunks** (exist on SOURCE but not TARGET): create the empty chunk on TARGET using TimescaleDB's internal API, then let livesync sync into it
+5. **Livesync re-syncs only affected chunks** — all other chunks remain untouched
+
+Use `--full-table` to force full-table reconcile for hypertables (truncate entire table instead of individual chunks).
+
+This surgical approach avoids re-syncing tables/chunks that are already consistent. The replication slot is preserved, so livesync resumes streaming for untouched data without any data loss.
 
 **Examples:**
 
@@ -456,6 +475,18 @@ Continue? (y/N) y
 
 [OK]    Reconciliation complete!
 ```
+
+---
+
+### apply-indexes
+
+Apply deferred indexes, constraints, and triggers to TARGET. Used after data sync when `--defer-indexes` was specified during setup.
+
+```bash
+./livesync.sh apply-indexes [--env-file <path>]
+```
+
+If a cached post-data dump exists (from the setup run), it is applied directly. Otherwise, it dumps post-data DDL from SOURCE and applies it to TARGET. Objects that already exist are silently skipped.
 
 ---
 
@@ -589,19 +620,49 @@ Step 3    pull Docker images
   │
 Step 4    test connectivity to SOURCE and TARGET
   │
+Step 4.5  check TimescaleDB version compatibility
+  │
 Step 5    configure SOURCE GUCs (wal_level=logical, etc.)
   │         ⚠ requires PostgreSQL restart
   │
 Step 6    create publication on SOURCE
   │
 Step 7    dump schema from SOURCE, restore on TARGET
+  │         (--defer-indexes: structure only, indexes applied later)
+  │
+Step 7.5  create hypertables on TARGET (empty, before data sync)
   │
 Step 8    start livesync container
   │
 Step 9    wait for sync + verify data consistency (--skip-verify to skip)
+  │
+Step 10   apply deferred indexes (if --defer-indexes was used)
 ```
 
 Each step can be skipped individually with the corresponding `--skip-*` flag if it was already completed in a previous run.
+
+---
+
+## Hypertable Support
+
+`livesync.sh` has native support for TimescaleDB hypertables:
+
+**During setup:**
+- Detects hypertables on SOURCE and creates them on TARGET as **empty hypertables** (before data sync starts)
+- Matches the dimension column and chunk interval from SOURCE
+- Checks TimescaleDB version compatibility — warns about version mismatches that can cause catalog incompatibilities
+
+**During reconcile:**
+- **Chunk-level reconcile** — drills down to individual chunks instead of re-syncing the entire hypertable
+- Chunks are matched by **time range** (not by name, since names differ between SOURCE and TARGET)
+- Only mismatched or missing chunks are re-synced
+- For a 152-chunk hypertable with 1 bad chunk, only that chunk's data is re-copied
+
+**Key design decisions:**
+- Hypertables are created empty on TARGET; livesync handles the data copy
+- `TRUNCATE` is used instead of `DROP TABLE` to preserve TimescaleDB's internal catalog
+- `subscription_rel` stores SOURCE chunk names, so state cleanup uses SOURCE names
+- State is reset to `'i'` (init) via `UPDATE`, not `DELETE`, to trigger re-sync
 
 ---
 
@@ -769,7 +830,7 @@ The script uses two Docker images:
 
 | Image | Default | Purpose |
 |-------|---------|---------|
-| `timescale/live-sync` | `v0.13.0` (pinned by sha256 digest) | Logical replication engine |
+| `timescale/live-sync` | `v0.13.4` (pinned by sha256 digest) | Logical replication engine |
 | `postgres` | `18-alpine` | Helper image for connectivity tests |
 
 The `update-check` command (and the setup flow) queries Docker Hub to check for newer versions and offers to upgrade. Version comparison uses semantic versioning, filtering out alpha/pre-release and architecture-specific tags.
@@ -778,36 +839,51 @@ The `update-check` command (and the setup flow) queries Docker Hub to check for 
 
 ## Testing
 
-The test suite validates all commands, options, and edge cases without requiring Docker, databases, or network access (except for `update-check` which queries Docker Hub).
+The test suite validates all commands, options, functions, and design invariants without requiring databases or network access (except for `update-check` which queries Docker Hub).
 
 ```bash
 # Run the full test suite
 bash test_livesync.sh
 ```
 
-**Coverage (69 tests across 19 categories):**
+**Coverage (303 tests across 40 categories):**
 
 | Category | Tests | Description |
 |----------|-------|-------------|
 | Syntax | 1 | `bash -n` parse validation |
-| Help/usage | 11 | All help flags, section presence |
-| Unknown args | 2 | Reject unknown commands and options |
+| Help/usage | 16 | All help flags, all sections present |
+| Help: commands | 11 | Every command listed in help |
+| Help: options | 27 | Every option keyword present |
+| Unknown args | 12 | Every subcommand rejects unknown flags |
 | Setup validation | 4 | Missing required parameters |
-| Parameter display | 8 | Single/multi schema, custom options, masked credentials |
-| Dry-run | 2 | Header and mode display |
-| Skip flags | 2 | All `--skip-*` combinations |
-| Start | 2 | Missing env, unknown options |
-| Stop | 1 | No container running |
-| Status | 1 | No container running |
-| Logs | 5 | All flag combinations, no container |
-| Check | 3 | Prerequisite detection |
+| Parameter display | 11 | Schemas, credentials masking, defaults |
+| Dry-run | 5 | Header, mode, early output, phase messages |
+| Skip flags | 12 | All `--skip-*` combinations, skip messages |
+| Start/Stop/Status | 4 | Env validation, no container |
+| Logs | 7 | All flag combos, `-f`/`-e` aliases |
+| Check | 3 | Prerequisite detection (Docker-aware) |
 | Check-connectivity | 2 | Missing env, unknown options |
-| Verify | 2 | Missing env, unknown options |
-| Update-check | 2 | Docker Hub query, unknown options |
-| Log-file | 4 | File creation, timestamps, color stripping, session header |
-| Env round-trip | 2 | Save and load SCHEMAS as CSV |
-| Semver compare | 10 | Equal, greater, less, alpha suffixes, mixed prefixes |
-| Reconcile | 5 | Help, unknown option, mutual exclusion, missing env, dry-run |
+| Verify | 8 | Env loading, checksum flags, SOURCE/TARGET display |
+| Reconcile | 15 | All flags, mutual exclusion, dry-run, multiple tables |
+| Apply-indexes | 3 | Missing env, unknown options, env loading |
+| Cleanup | 12 | All flags, plan display, keep-schema/publication |
+| Update-check | 3 | Docker Hub query, env file loading |
+| Log-file | 6 | Timestamps, no ANSI, session header, append behavior |
+| Env round-trip | 9 | CSV schemas, export prefix, single/multi schema |
+| Semver compare | 19 | Versions, suffixes, edge cases |
+| mask_uri | 4 | URI masking, passthrough |
+| format_number | 5 | Thousand separators |
+| Defaults | 7 | Publication, subscription, container, repo, tags |
+| Hypertable creation | 2 | create_hypertable present, no migrate_data |
+| Chunk reconcile design | 10 | TRUNCATE not DROP, SOURCE names, state reset, time-range matching |
+| Script structure | 53 | All routes, cmd_ functions, helper functions |
+| Safety | 1 | `set -euo pipefail` |
+| Log-file position | 1 | `--log-file` must precede command |
+| Subcommand help | 18 | `-h`/`--help` on every subcommand |
+| Edge cases | 2 | Missing option values |
+| Cleanup steps | 5 | Plan display, destructive warning |
+| Flag combinations | 2 | Mutual exclusion, multi-table |
+| Password masking | 3 | No password leak in output |
 
 ---
 
@@ -840,6 +916,19 @@ After the `setup` command configures SOURCE GUCs (`wal_level = 'logical'`, etc.)
 - **Managed services:** The restart may happen automatically or through the provider's console
 
 The script will pause and wait for you to confirm the restart before continuing.
+
+### Connectivity failures
+
+The `test_connectivity` function retries 3 times (interactive) or fails fast (non-interactive) and provides specific diagnostics:
+
+| Error | Diagnosis |
+|-------|-----------|
+| DNS resolution failed | Hostname cannot be resolved — check the URI |
+| Connection refused | Host reached but port not listening — check PostgreSQL is running |
+| Connection timed out | Firewall, security group, or VPC peering issue |
+| Authentication failed | Wrong username/password or pg_hba.conf restriction |
+| SSL/TLS error | Certificate issue or wrong sslmode |
+| Database not found | Server reached but database doesn't exist |
 
 ### Container fails to start
 
