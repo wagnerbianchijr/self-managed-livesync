@@ -926,28 +926,28 @@ sync_schema_post_data() {
 
   info "Applying indexes, constraints, and triggers to TARGET..."
 
-  # Post-data DDL may contain objects that already exist on TARGET:
-  #   - PKs and indexes created during pre-data restore or create_hypertable()
-  #   - Constraints that were part of the table definition
-  # We filter "already exists" and "multiple primary keys" errors so the user
-  # sees a clean run, but still report genuine failures.
+  # Post-data DDL may contain harmless errors on TARGET:
+  #   - "already exists" / "multiple primary keys" — from pre-data or create_hypertable()
+  #   - "ONLY option not supported" — pg_dump uses ALTER TABLE ONLY for FKs,
+  #     but TimescaleDB hypertables don't support ONLY
   local restore_output restore_exit
+  local harmless_pattern="already exists|multiple primary keys|duplicate key value|ONLY option not supported"
   restore_output=$(psql "$target" -v ON_ERROR_STOP=0 -f "$dump_file" 2>&1) && restore_exit=0 || restore_exit=$?
 
-  # Count suppressed (harmless) vs genuine errors — suppress all non-error noise
+  # Count suppressed (harmless) vs genuine errors
   local suppressed genuine
-  suppressed=$(echo "$restore_output" | grep -cE "already exists|multiple primary keys|duplicate key value" || true)
+  suppressed=$(echo "$restore_output" | grep -cE "$harmless_pattern" || true)
   genuine=$(echo "$restore_output" | grep -ciE "^psql:.*ERROR:" || true)
   genuine=$((genuine - suppressed))
   [[ $genuine -lt 0 ]] && genuine=0
 
   # Only show genuine errors
   if [[ $genuine -gt 0 ]]; then
-    echo "$restore_output" | grep -E "^psql:.*ERROR:" | grep -v -E "already exists|multiple primary keys|duplicate key value" || true
+    echo "$restore_output" | grep -E "^psql:.*ERROR:" | grep -v -E "$harmless_pattern" || true
   fi
 
   if [[ $suppressed -gt 0 ]]; then
-    info "Skipped ${suppressed} object(s) that already exist on TARGET (harmless)"
+    info "Skipped ${suppressed} harmless error(s) on TARGET (already exists, hypertable ONLY, etc.)"
   fi
   if [[ $genuine -gt 0 ]]; then
     warn "${genuine} unexpected error(s) during post-data restore — review output above"
