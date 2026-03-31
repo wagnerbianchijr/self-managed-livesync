@@ -1155,7 +1155,7 @@ start_container() {
     --publication "$publication" \
     --subscription "$subscription" \
     --source "$source" \
-    --target "$target"
+    --target "$target" > /dev/null
 
   sleep 3
 
@@ -2152,7 +2152,7 @@ verify_data() {
   echo ""
   local total_issues=$((mismatches + checksum_mismatches))
   if [[ $total_issues -eq 0 ]]; then
-    ok "All ${total} table(s) verified — data is consistent"
+    ok "All ${total} tables and chunks verified — data is now consistent"
     return 0
   else
     err "${mismatches} row count mismatch(es), ${checksum_mismatches} checksum mismatch(es) out of ${total} table(s)"
