@@ -889,7 +889,10 @@ sync_schema_structure() {
   ok "Table structures dumped to ${dump_file}"
 
   info "Restoring table structures to TARGET..."
+  # Disable TimescaleDB background workers/triggers during restore
+  psql "$target" -c "SELECT timescaledb_pre_restore();" > /dev/null 2>&1 || true
   psql "$target" -v ON_ERROR_STOP=0 -f "$dump_file" > /dev/null 2>&1
+  psql "$target" -c "SELECT timescaledb_post_restore();" > /dev/null 2>&1 || true
 
   ok "Table structures restored to TARGET"
 }
@@ -934,7 +937,10 @@ sync_schema_post_data() {
   #     Also reported in 2024:  https://github.com/timescale/timescaledb/issues/7137
   local restore_output restore_exit
   local harmless_pattern="already exists|multiple primary keys|duplicate key value|ONLY option not supported"
+  # Disable TimescaleDB background workers/triggers during restore
+  psql "$target" -c "SELECT timescaledb_pre_restore();" > /dev/null 2>&1 || true
   restore_output=$(psql "$target" -v ON_ERROR_STOP=0 -f "$dump_file" 2>&1) && restore_exit=0 || restore_exit=$?
+  psql "$target" -c "SELECT timescaledb_post_restore();" > /dev/null 2>&1 || true
 
   # Count suppressed (harmless) vs genuine errors
   local suppressed genuine
@@ -2461,7 +2467,9 @@ cmd_apply_indexes() {
   local dump_file="${DUMP_DIR}/schemas-post-data.sql"
   if [[ -f "$dump_file" ]]; then
     info "Applying cached post-data DDL from ${dump_file}..."
-    psql "$TARGET" -v ON_ERROR_STOP=0 -f "$dump_file"
+    psql "$TARGET" -c "SELECT timescaledb_pre_restore();" > /dev/null 2>&1 || true
+    psql "$TARGET" -v ON_ERROR_STOP=0 -f "$dump_file" > /dev/null 2>&1
+    psql "$TARGET" -c "SELECT timescaledb_post_restore();" > /dev/null 2>&1 || true
     ok "Indexes, constraints, and triggers applied to TARGET"
   else
     info "No cached post-data dump found. Dumping from SOURCE and applying..."
