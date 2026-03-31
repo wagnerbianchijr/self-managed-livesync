@@ -588,18 +588,76 @@ check_prerequisites() {
 # ─── Connectivity tests ─────────────────────────────────────────────────────
 test_connectivity() {
   local label="$1" connstr="$2" pg_image="$3"
+  local masked
+  masked=$(mask_uri "$connstr")
 
-  info "Testing connectivity to ${label}..."
-  local result
-  if result=$(docker run --rm --network host "$pg_image" \
-    psql "$connstr" -c "SELECT current_database(), now();" 2>&1); then
-    ok "${label} is reachable"
-    echo "$result" | head -5
-  else
-    err "Cannot connect to ${label}"
-    echo "$result" >&2
-    return 1
+  info "Testing connectivity to ${label} (${masked})..."
+
+  # Only retry in interactive mode — non-interactive (piped, cron, tests) fails fast
+  local retries=1
+  if [[ -t 0 ]]; then
+    retries=3
   fi
+  local delay=3
+  local attempt=1
+  local result exit_code
+
+  while [[ $attempt -le $retries ]]; do
+    result=$(docker run --rm --network host "$pg_image" \
+      psql "$connstr" -c "SELECT current_database(), version();" 2>&1) && exit_code=0 || exit_code=$?
+
+    if [[ $exit_code -eq 0 ]]; then
+      ok "${label} is reachable"
+      echo "$result" | head -5
+      return 0
+    fi
+
+    if [[ $attempt -lt $retries ]]; then
+      warn "${label} connection attempt ${attempt}/${retries} failed — retrying in ${delay}s..."
+      sleep "$delay"
+      delay=$((delay * 2))
+    fi
+    attempt=$((attempt + 1))
+  done
+
+  # All retries exhausted — diagnose the failure
+  err "Cannot connect to ${label} after ${retries} attempts"
+  echo ""
+
+  # Provide specific diagnosis based on the error output
+  if echo "$result" | grep -qi "could not translate host name\|Name or service not known\|nodename nor servname"; then
+    err "  DNS resolution failed — the hostname in your connection string cannot be resolved."
+    err "  Hint: Verify the hostname is correct and your DNS/network is working."
+    err "        URI: ${masked}"
+  elif echo "$result" | grep -qi "Connection refused\|could not connect to server"; then
+    err "  Connection refused — the host was reached but nothing is listening on the port."
+    err "  Hint: Verify the port is correct and the PostgreSQL service is running."
+    err "        URI: ${masked}"
+  elif echo "$result" | grep -qi "timeout expired\|could not receive data\|Operation timed out\|connection timed out"; then
+    err "  Connection timed out — the host did not respond."
+    err "  Hint: Check firewall rules, security groups, or VPC peering. The port may be blocked."
+    err "        URI: ${masked}"
+  elif echo "$result" | grep -qi "password authentication failed\|no pg_hba.conf entry\|FATAL.*authentication"; then
+    err "  Authentication failed — credentials were rejected by the server."
+    err "  Hint: Verify username and password. Check pg_hba.conf allows connections from this host."
+    err "        URI: ${masked}"
+  elif echo "$result" | grep -qi "SSL\|certificate\|TLS"; then
+    err "  SSL/TLS error — the secure connection could not be established."
+    err "  Hint: Check your sslmode setting and ensure certificates are valid."
+    err "        URI: ${masked}"
+  elif echo "$result" | grep -qi 'database ".*" does not exist\|FATAL.*database'; then
+    err "  Database not found — connected to the server but the database does not exist."
+    err "  Hint: Verify the database name in your connection string."
+    err "        URI: ${masked}"
+  elif echo "$result" | grep -qi "docker.*not found\|Cannot connect to the Docker daemon"; then
+    err "  Docker error — cannot run the connectivity test container."
+    err "  Hint: Ensure Docker is installed and the daemon is running (docker info)."
+  else
+    err "  Unexpected error. Raw output:"
+    echo "$result" | head -10 | sed 's/^/    /' >&2
+  fi
+  echo ""
+  return 1
 }
 
 # ─── Hypertable compatibility check ───────────────────────────────────────────
@@ -861,7 +919,37 @@ sync_schema_post_data() {
   ok "Post-data DDL dumped to ${dump_file}"
 
   info "Applying indexes, constraints, and triggers to TARGET..."
-  psql "$target" -v ON_ERROR_STOP=0 -f "$dump_file"
+
+  # Post-data DDL may contain objects that already exist on TARGET:
+  #   - PKs and indexes created during pre-data restore or create_hypertable()
+  #   - Constraints that were part of the table definition
+  # We filter "already exists" and "multiple primary keys" errors so the user
+  # sees a clean run, but still report genuine failures.
+  local restore_output restore_exit
+  restore_output=$(psql "$target" -v ON_ERROR_STOP=0 -f "$dump_file" 2>&1) && restore_exit=0 || restore_exit=$?
+
+  # Filter known-harmless errors, show the rest
+  local filtered
+  filtered=$(echo "$restore_output" | grep -v -E \
+    "already exists|multiple primary keys|duplicate key value" || true)
+
+  if [[ -n "$filtered" ]]; then
+    echo "$filtered"
+  fi
+
+  # Count suppressed vs genuine errors
+  local suppressed genuine
+  suppressed=$(echo "$restore_output" | grep -cE "already exists|multiple primary keys|duplicate key value" || true)
+  genuine=$(echo "$restore_output" | grep -ciE "^psql:.*ERROR:" || true)
+  genuine=$((genuine - suppressed))
+  [[ $genuine -lt 0 ]] && genuine=0
+
+  if [[ $suppressed -gt 0 ]]; then
+    info "Skipped ${suppressed} object(s) that already exist on TARGET (harmless)"
+  fi
+  if [[ $genuine -gt 0 ]]; then
+    warn "${genuine} unexpected error(s) during post-data restore — review output above"
+  fi
 
   ok "Indexes, constraints, and triggers applied to TARGET"
 }
@@ -1692,14 +1780,22 @@ wait_and_verify() {
       prev_pending="$pending"
     fi
 
-    # If stuck on the same count, show which relations are pending
+    # If stuck on the same count, show a summary (not raw OIDs)
     if (( stuck_since > 0 && stuck_since % 60 == 0 )); then
-      warn "  ${pending} relation(s) not progressing for ${stuck_since}s — pending relations:"
+      warn "  ${pending} relation(s) not progressing for ${stuck_since}s"
+      # Show count by state: i=initial copy, d=data copy, s=sync, f=finalize
       psql "$target" -tAX -c "
-        SELECT '    - ' || rrelid::regclass || ' (state: ' || state || ')'
+        SELECT '      ' ||
+          CASE state
+            WHEN 'i' THEN 'initial copy'
+            WHEN 'd' THEN 'data copy'
+            WHEN 's' THEN 'sync'
+            WHEN 'f' THEN 'finalize'
+            ELSE state
+          END || ': ' || count(*)
         FROM _ts_live_sync.subscription_rel
         WHERE subname = '${subscription}' AND state != 'r'
-        ORDER BY 1;
+        GROUP BY state ORDER BY count(*) DESC;
       " 2>/dev/null || true
     else
       info "  ${pending} table(s)/chunk(s) still syncing... (${elapsed}s elapsed)"
