@@ -1164,8 +1164,8 @@ start_container() {
 stop_container() {
   if docker ps -q -f "name=${CONTAINER_NAME}" | grep -q .; then
     info "Stopping container '${CONTAINER_NAME}'..."
-    docker stop "$CONTAINER_NAME"
-    docker rm "$CONTAINER_NAME" 2>/dev/null || true
+    docker stop "$CONTAINER_NAME" > /dev/null
+    docker rm "$CONTAINER_NAME" > /dev/null 2>&1 || true
     ok "Container stopped and removed"
   else
     # Remove stopped container if it exists
@@ -1770,7 +1770,7 @@ reconcile_chunks() {
     local src_name="${src_fqn#*.}"
 
     info "  Truncating TARGET chunk ${tgt_fqn}..."
-    psql "$target" -c "TRUNCATE ${tgt_fqn};" 2>&1 || warn "  Could not truncate ${tgt_fqn}"
+    psql "$target" -c "TRUNCATE ${tgt_fqn};" > /dev/null 2>&1 || warn "  Could not truncate ${tgt_fqn}"
 
     # subscription_rel stores SOURCE chunk names, not TARGET names.
     # Reset state to 'i' (init) so livesync re-syncs this chunk.
