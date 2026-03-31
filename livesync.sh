@@ -2200,10 +2200,29 @@ cmd_reconcile() {
       info "  ${t}  (hypertable, SOURCE: ${src_rc}, TARGET: ${tgt_rc}) — drilling down to chunks..."
       find_mismatched_chunks "$SOURCE" "$TARGET" "$t" "$do_checksum" "$checksum_max_rows"
       if [[ ${#MISMATCHED_CHUNKS[@]} -gt 0 ]]; then
-        hypertable_tables+=("$t")
+        # Check if any chunks are MISSING on TARGET (not just mismatched).
+        # Livesync discovers chunks from TARGET's catalog, so it can't sync
+        # a chunk that doesn't exist on TARGET. For MISSING chunks, fall back
+        # to full-table reconcile for the parent hypertable.
+        local has_missing=false
+        local target_only_chunks=()
         for c in "${MISMATCHED_CHUNKS[@]}"; do
-          all_chunks_to_reconcile+=("$c")
+          if [[ "$c" == MISSING:* ]]; then
+            has_missing=true
+          else
+            target_only_chunks+=("$c")
+          fi
         done
+
+        if [[ "$has_missing" == "true" ]]; then
+          warn "  ${t} has chunks MISSING on TARGET — falling back to full-table reconcile"
+          regular_tables+=("$t")
+        elif [[ ${#target_only_chunks[@]} -gt 0 ]]; then
+          hypertable_tables+=("$t")
+          for c in "${target_only_chunks[@]}"; do
+            all_chunks_to_reconcile+=("$c")
+          done
+        fi
       else
         info "  ${t}  — all chunks match, skipping"
       fi
