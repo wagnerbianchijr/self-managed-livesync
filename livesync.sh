@@ -171,7 +171,7 @@ check_image_updates() {
     local cmp=0
     semver_compare "$livesync_tag" "$latest_ls_tag" && cmp=0 || cmp=$?
     if [[ $cmp -eq 2 ]]; then
-      echo ""
+    
       warn "A newer live-sync image is available!"
       echo -e "  Current: ${YELLOW}${livesync_repo}:${livesync_tag}${NC}"
       echo -e "  Latest:  ${GREEN}${livesync_repo}:${latest_ls_tag}${NC}"
@@ -187,7 +187,7 @@ check_image_updates() {
   local latest_pg_tag
   if latest_pg_tag=$(fetch_latest_pg_tag "$pg_repo" "$pg_tag"); then
     if [[ "$latest_pg_tag" != "$pg_tag" ]]; then
-      echo ""
+    
       warn "A newer Postgres image is available!"
       echo -e "  Current: ${YELLOW}${pg_repo}:${pg_tag}${NC}"
       echo -e "  Latest:  ${GREEN}${pg_repo}:${latest_pg_tag}${NC}"
@@ -201,7 +201,7 @@ check_image_updates() {
 
   # Prompt to upgrade if updates are available and terminal is interactive
   if [[ "$has_update" == "true" ]]; then
-    echo ""
+  
     if [[ -t 0 ]]; then
       local answer
       read -rp "$(echo -e "[$(_ts)] ${CYAN}[INFO]${NC}  Use latest image versions? [Y/n] ")" answer
@@ -477,29 +477,29 @@ check_prerequisites() {
   done
 
   if [[ "$has_daemon_issue" == "true" && ${#installable[@]} -eq 0 ]]; then
-    echo ""
+  
     err "Docker daemon is not running. Please start it before continuing."
     echo "  macOS:  open -a Docker"
     echo "  Linux:  sudo systemctl start docker"
-    echo ""
+  
     return 1
   fi
 
   # If auto-install is not requested, just report and exit
   if [[ "$auto_install" == "false" ]]; then
-    echo ""
+  
     err "Missing prerequisites. Please install the missing tools before continuing."
-    echo ""
+  
     echo "  Docker:   https://docs.docker.com/engine/install/"
     echo "  psql:     apt install postgresql-client  OR  brew install libpq"
     echo "  pg_dump:  (usually included with postgresql-client)"
     echo "  curl:     apt install curl  OR  brew install curl"
-    echo ""
+  
     return 1
   fi
 
   # Auto-install flow
-  echo ""
+
   local pkg_mgr
   pkg_mgr=$(detect_pkg_manager)
 
@@ -515,7 +515,7 @@ check_prerequisites() {
 
   info "Missing tools: ${missing_display}"
   info "Package manager detected: ${pkg_mgr}"
-  echo ""
+
 
   if [[ -t 0 ]]; then
     local answer
@@ -552,7 +552,7 @@ check_prerequisites() {
     fi
   done
 
-  echo ""
+
   info "Re-checking prerequisites after install..."
 
   # Re-verify everything
@@ -626,7 +626,7 @@ test_connectivity() {
 
   # All retries exhausted — diagnose the failure
   err "Cannot connect to ${label} after ${retries} attempts"
-  echo ""
+
 
   # Provide specific diagnosis based on the error output
   if echo "$result" | grep -qi "could not translate host name\|Name or service not known\|nodename nor servname"; then
@@ -660,7 +660,7 @@ test_connectivity() {
     err "  Unexpected error. Raw output:"
     echo "$result" | head -10 | sed 's/^/    /' >&2
   fi
-  echo ""
+
   return 1
 }
 
@@ -703,26 +703,26 @@ check_hypertable_compat() {
   # Compare versions when both sides have TimescaleDB
   if [[ -n "$src_tsdb_version" && -n "$tgt_tsdb_version" ]]; then
     if [[ "$src_tsdb_version" != "$tgt_tsdb_version" ]]; then
-      echo ""
+    
       warn "=========================================="
       warn "  TimescaleDB Version Mismatch"
       warn "=========================================="
-      echo ""
+    
       warn "SOURCE: TimescaleDB ${src_tsdb_version}"
       warn "TARGET: TimescaleDB ${tgt_tsdb_version}"
-      echo ""
+    
       warn "Mismatched versions can cause catalog incompatibilities that"
       warn "silently break hypertable chunk replication (e.g. the chunk.dropped"
       warn "column was removed in 2.26.0)."
-      echo ""
+    
       warn "Recommended: match the TimescaleDB version on both sides."
-      echo ""
+    
       read -rp "Continue despite version mismatch? (y/N) " confirm
       if [[ ! "$confirm" =~ ^[Yy] ]]; then
         die "Aborted — align TimescaleDB versions before retrying"
       fi
       warn "Continuing with mismatched TimescaleDB versions"
-      echo ""
+    
     else
       ok "TimescaleDB versions match (${src_tsdb_version})"
     fi
@@ -766,17 +766,17 @@ check_hypertable_compat() {
   " 2>/dev/null) || has_dropped="?"
 
   if [[ "$has_dropped" == "0" ]]; then
-    echo ""
+  
     err "=========================================="
     err "  Hypertable Chunk Catalog Incompatibility"
     err "=========================================="
-    echo ""
+  
     err "SOURCE has TimescaleDB ${src_tsdb_version} which removed the 'dropped'"
     err "column from _timescaledb_catalog.chunk."
     err ""
     err "Live-sync queries this column to discover hypertable chunks."
     err "Without it, hypertables will appear synced but contain 0 rows."
-    echo ""
+  
     err "Affected hypertable(s):"
     psql "$source" -tAX -c "
       SELECT '  - ' || hypertable_schema || '.' || hypertable_name
@@ -784,12 +784,12 @@ check_hypertable_compat() {
       WHERE hypertable_schema = ANY(${arr})
       ORDER BY 1;
     " 2>/dev/null || true
-    echo ""
+  
     warn "Options:"
     warn "  1. Match SOURCE version to TARGET: ALTER EXTENSION timescaledb UPDATE TO '${tgt_tsdb_version:-2.25.x}';"
     warn "  2. Use a newer live-sync version that supports TimescaleDB ${src_tsdb_version}"
     warn "  3. Continue anyway (hypertables will NOT sync data)"
-    echo ""
+  
     read -rp "Continue despite this issue? (y/N) " confirm
     if [[ ! "$confirm" =~ ^[Yy] ]]; then
       die "Aborted — fix the TimescaleDB version incompatibility before retrying"
@@ -816,7 +816,7 @@ SQL
   warn "GUC changes applied. A PostgreSQL restart is required for wal_level to take effect."
   warn "If SOURCE is a managed service, the restart may happen automatically."
   warn "If SOURCE is self-managed, run: systemctl restart postgresql"
-  echo ""
+
   read -rp "Press ENTER after PostgreSQL has been restarted (or Ctrl+C to abort)..."
 
   info "Verifying GUC values..."
@@ -1266,7 +1266,7 @@ cmd_setup() {
   schemas_display=$(IFS=','; echo "${SCHEMAS[*]}")
   schemas_display="${schemas_display//,/, }"
 
-  echo ""
+
   if [[ "$DRY_RUN" == "true" ]]; then
     info "=========================================="
     info "  Live-Sync Setup (DRY RUN)"
@@ -1276,7 +1276,7 @@ cmd_setup() {
     info "  Live-Sync Setup"
     info "=========================================="
   fi
-  echo ""
+
   info "SOURCE:          $(mask_uri "$SOURCE")"
   info "TARGET:          $(mask_uri "$TARGET")"
   info "SCHEMA(S):       ${schemas_display}"
@@ -1287,19 +1287,19 @@ cmd_setup() {
   if [[ "$DRY_RUN" == "true" ]]; then
     info "MODE:            dry-run (no changes will be made)"
   fi
-  echo ""
+
 
   # Step 1: Prerequisites (auto-install if missing)
   check_prerequisites "true" || exit 1
-  echo ""
+
 
   # Step 1.5: Check for image updates
   if [[ "$SKIP_UPDATE_CHECK" == "false" ]]; then
     check_image_updates
-    echo ""
+  
   else
     info "Skipping Docker image update check (--skip-update-check)"
-    echo ""
+  
   fi
 
   # Step 2: Write .env file
@@ -1308,112 +1308,112 @@ cmd_setup() {
   else
     write_env_file "$ENV_FILE"
   fi
-  echo ""
+
 
   # Step 3: Pull Docker images
   pull_images "$LIVESYNC_IMAGE" "$PG_IMAGE"
-  echo ""
+
 
   # Step 4: Test connectivity
   test_connectivity "SOURCE" "$SOURCE" "$PG_IMAGE" || exit 1
-  echo ""
+
   test_connectivity "TARGET" "$TARGET" "$PG_IMAGE" || exit 1
-  echo ""
+
 
   # Step 4.5: Check TimescaleDB compatibility for hypertable replication
   check_hypertable_compat "$SOURCE" "$TARGET" "${SCHEMAS[@]}"
-  echo ""
+
 
   # ── From here on, steps modify databases or start the container ──
 
   # Step 5: Configure SOURCE GUCs
   if [[ "$SKIP_GUC" == "true" ]]; then
     info "Skipping GUC configuration (--skip-guc-config)"
-    echo ""
+  
   elif [[ "$DRY_RUN" == "true" ]]; then
     info "[dry-run] Would configure SOURCE GUCs (wal_level=logical, max_wal_senders=10, etc.)"
-    echo ""
+  
   else
     configure_source_gucs "$SOURCE"
-    echo ""
+  
   fi
 
   # Step 6: Create publication
   if [[ "$SKIP_PUB" == "true" ]]; then
     info "Skipping publication creation (--skip-publication)"
-    echo ""
+  
   elif [[ "$DRY_RUN" == "true" ]]; then
     info "[dry-run] Would create publication '${PUBLICATION}' for schema(s): ${schemas_display}"
-    echo ""
+  
   else
     create_publication "$SOURCE" "$PUBLICATION" "${SCHEMAS[@]}"
-    echo ""
+  
   fi
 
   # Step 7: Schema dump & restore
   if [[ "$SKIP_SCHEMA" == "true" ]]; then
     info "Skipping schema dump/restore (--skip-dump-restore)"
-    echo ""
+  
   elif [[ "$DRY_RUN" == "true" ]]; then
     if [[ "$DEFER_INDEXES" == "true" ]]; then
       info "[dry-run] Would dump table structures only (deferring indexes/constraints)"
     else
       info "[dry-run] Would dump schema(s) '${schemas_display}' from SOURCE and restore to TARGET"
     fi
-    echo ""
+  
   elif [[ "$DEFER_INDEXES" == "true" ]]; then
     sync_schema_structure "$SOURCE" "$TARGET" "${SCHEMAS[@]}"
-    echo ""
+  
   else
     sync_schema "$SOURCE" "$TARGET" "${SCHEMAS[@]}"
-    echo ""
+  
   fi
 
   # Step 7.5: Create hypertables on TARGET
   if [[ "$SKIP_SCHEMA" == "true" || "$SKIP_HYPERTABLE" == "true" ]]; then
     if [[ "$SKIP_HYPERTABLE" == "true" ]]; then
       info "Skipping hypertable creation (--skip-hypertable-creation)"
-      echo ""
+    
     fi
   elif [[ "$DRY_RUN" == "true" ]]; then
     info "[dry-run] Would create hypertables on TARGET based on SOURCE configuration"
-    echo ""
+  
   else
     create_hypertables_on_target "$SOURCE" "$TARGET" "${SCHEMAS[@]}"
-    echo ""
+  
   fi
 
   # Step 8: Start container
   if [[ "$DRY_RUN" == "true" ]]; then
     info "[dry-run] Would start livesync container with image ${LIVESYNC_IMAGE}"
-    echo ""
+  
     ok "=========================================="
     ok "  Dry run complete — all validations passed"
     ok "=========================================="
-    echo ""
+  
     info "Run again without --dry-run to execute setup."
   else
     start_container "$LIVESYNC_IMAGE" "$PUBLICATION" "$SUBSCRIPTION" "$SOURCE" "$TARGET"
-    echo ""
+  
 
     # Step 9: Verify data consistency
     if [[ "$SKIP_VERIFY" == "true" ]]; then
       info "Skipping verification (--skip-verify)"
-      echo ""
+    
     else
       wait_and_verify "$TARGET" "$SUBSCRIPTION" "$SOURCE" "${SCHEMAS[@]}"
     fi
 
     # Step 10: Apply deferred indexes/constraints
     if [[ "$DEFER_INDEXES" == "true" ]]; then
-      echo ""
+    
       info "=========================================="
       info "  Post-Sync: Indexes & Constraints"
       info "=========================================="
-      echo ""
+    
       info "Data sync is complete. You can now create indexes, constraints,"
       info "and triggers on TARGET to match SOURCE."
-      echo ""
+    
       if [[ -t 0 ]]; then
         local answer
         read -rp "Apply indexes and constraints now? [Y/n] " answer
@@ -1435,7 +1435,7 @@ cmd_setup() {
     ok "=========================================="
     ok "  Live-Sync setup complete!"
     ok "=========================================="
-    echo ""
+  
     info "Useful commands:"
     echo "  ./livesync.sh logs --follow         # tail logs"
     echo "  ./livesync.sh logs --follow --errors # tail error logs"
@@ -1508,18 +1508,18 @@ cmd_check_connectivity() {
 
   load_env_file "$env_file"
 
-  echo ""
+
   info "=========================================="
   info "  Connectivity Check"
   info "=========================================="
-  echo ""
+
 
   local failed=0
 
   test_connectivity "SOURCE" "$SOURCE" "$PG_IMAGE" || failed=1
-  echo ""
+
   test_connectivity "TARGET" "$TARGET" "$PG_IMAGE" || failed=1
-  echo ""
+
 
   if [[ "$failed" -eq 0 ]]; then
     ok "Both SOURCE and TARGET are reachable"
@@ -1847,7 +1847,7 @@ wait_and_verify() {
 
   info "Waiting for initial sync to complete before verifying..."
   info "Polling livesync status (this may take a while for large tables)..."
-  echo ""
+
 
   local max_wait=600
   local elapsed=0
@@ -1887,7 +1887,7 @@ wait_and_verify() {
     " 2>/dev/null) || pending="?"
     if [[ "$pending" == "0" ]]; then
       ok "Initial sync complete"
-      echo ""
+    
       break
     fi
 
@@ -1923,7 +1923,7 @@ wait_and_verify() {
     # If stuck beyond threshold, move on to verify
     if (( stuck_since >= stuck_threshold )); then
       warn "  No progress for ${stuck_threshold}s. Proceeding to verification..."
-      echo ""
+    
       break
     fi
 
@@ -1932,10 +1932,10 @@ wait_and_verify() {
   done
   if (( elapsed >= max_wait )); then
     warn "Timed out waiting for sync (${max_wait}s). Running verify anyway..."
-    echo ""
+  
   fi
   verify_data "$source" "$target" "false" "0" "${schemas[@]}"
-  echo ""
+
 }
 
 # Drop subscription on TARGET (so livesync can recreate it cleanly)
@@ -2033,7 +2033,7 @@ verify_data() {
   local table_count
   table_count=$(echo "$tables" | wc -l | tr -d ' ')
   info "Found ${table_count} table(s) to verify"
-  echo ""
+
 
   # Print header
   if [[ "$do_checksum" == "true" ]]; then
@@ -2149,7 +2149,7 @@ verify_data() {
   done <<< "$tables"
 
   # Summary
-  echo ""
+
   local total_issues=$((mismatches + checksum_mismatches))
   if [[ $total_issues -eq 0 ]]; then
     ok "All ${total} tables and chunks verified — data is now consistent"
@@ -2178,11 +2178,11 @@ cmd_verify() {
 
   load_env_file "$env_file"
 
-  echo ""
+
   info "=========================================="
   info "  Live-Sync Data Verification"
   info "=========================================="
-  echo ""
+
   info "SOURCE: $(mask_uri "$SOURCE")"
   info "TARGET: $(mask_uri "$TARGET")"
   if [[ "$do_checksum" == "true" ]]; then
@@ -2190,7 +2190,7 @@ cmd_verify() {
   else
     info "Checksum: disabled (use --checksum to enable)"
   fi
-  echo ""
+
 
   verify_data "$SOURCE" "$TARGET" "$do_checksum" "$checksum_max_rows" "${SCHEMAS[@]}"
 }
@@ -2231,7 +2231,7 @@ cmd_reconcile() {
   load_env_file "$env_file"
 
   # Banner
-  echo ""
+
   if [[ "$dry_run" == "true" ]]; then
     info "=========================================="
     info "  Live-Sync Reconciliation (DRY RUN)"
@@ -2241,14 +2241,14 @@ cmd_reconcile() {
     info "  Live-Sync Reconciliation"
     info "=========================================="
   fi
-  echo ""
+
   info "SOURCE: $(mask_uri "$SOURCE")"
   info "TARGET: $(mask_uri "$TARGET")"
-  echo ""
+
 
   # Pre-flight: check hypertable compatibility
   check_hypertable_compat "$SOURCE" "$TARGET" "${SCHEMAS[@]}"
-  echo ""
+
 
   # Determine tables to reconcile
   local tables_to_reconcile=()
@@ -2280,10 +2280,10 @@ cmd_reconcile() {
   else
     # Run verify to find mismatches
     info "Running verification to identify mismatched tables..."
-    echo ""
+  
     MISMATCHED_TABLES=()
     verify_data "$SOURCE" "$TARGET" "$do_checksum" "$checksum_max_rows" "${SCHEMAS[@]}" || true
-    echo ""
+  
 
     if [[ ${#MISMATCHED_TABLES[@]} -eq 0 ]]; then
       ok "All tables are consistent — nothing to reconcile"
@@ -2308,7 +2308,7 @@ cmd_reconcile() {
 
   local table_count=${#tables_to_reconcile[@]}
   info "Analyzing ${table_count} table(s) to reconcile..."
-  echo ""
+
 
   for t in "${tables_to_reconcile[@]}"; do
     local src_rc tgt_rc
@@ -2331,7 +2331,7 @@ cmd_reconcile() {
       regular_tables+=("$t")
     fi
   done
-  echo ""
+
 
   # Check if there's anything to do
   if [[ ${#regular_tables[@]} -eq 0 && ${#all_chunks_to_reconcile[@]} -eq 0 ]]; then
@@ -2353,7 +2353,7 @@ cmd_reconcile() {
       echo "    - ${c}"
     done
   fi
-  echo ""
+
 
   # Dry-run exit
   if [[ "$dry_run" == "true" ]]; then
@@ -2382,11 +2382,11 @@ cmd_reconcile() {
       return 0
     fi
   fi
-  echo ""
+
 
   # Step 1: Stop livesync container
   stop_container
-  echo ""
+
 
   # Step 2: Reconcile regular tables (existing behavior)
   if [[ ${#regular_tables[@]} -gt 0 ]]; then
@@ -2398,13 +2398,13 @@ cmd_reconcile() {
       return 1
     fi
     ok "Regular tables truncated successfully"
-    echo ""
+  
   fi
 
   # Step 3: Reconcile hypertable chunks (drop + clean state)
   if [[ ${#all_chunks_to_reconcile[@]} -gt 0 ]]; then
     reconcile_chunks "$SOURCE" "$TARGET" "$SUBSCRIPTION" "${all_chunks_to_reconcile[@]}"
-    echo ""
+  
   fi
 
   # Step 4: Restart livesync container
@@ -2412,14 +2412,14 @@ cmd_reconcile() {
   if [[ "$no_restart" != "true" ]]; then
     info "Restarting livesync container (will re-sync ${total_affected} table(s)/chunk(s))..."
     start_container "$LIVESYNC_IMAGE" "$PUBLICATION" "$SUBSCRIPTION" "$SOURCE" "$TARGET"
-    echo ""
+  
 
     # Step 5: Wait for sync and verify
     wait_and_verify "$TARGET" "$SUBSCRIPTION" "$SOURCE" "${SCHEMAS[@]}"
   else
     info "Skipping container restart (--no-restart). Start manually with:"
     info "  ./livesync.sh start"
-    echo ""
+  
   fi
 
   ok "Reconciliation complete!"
@@ -2497,15 +2497,15 @@ cmd_cleanup() {
 
   load_env_file "$env_file"
 
-  echo ""
+
   info "=========================================="
   info "  Live-Sync Cleanup"
   info "=========================================="
-  echo ""
+
   info "SOURCE: $(mask_uri "$SOURCE")"
   info "TARGET: $(mask_uri "$TARGET")"
   info "SCHEMA(S): $(IFS=','; echo "${SCHEMAS[*]}")"
-  echo ""
+
 
   info "This will:"
   info "  1. Stop and remove the livesync container"
@@ -2520,7 +2520,7 @@ cmd_cleanup() {
   else
     info "  4. Keep publication on SOURCE (--keep-publication)"
   fi
-  echo ""
+
 
   if [[ "$skip_confirm" != "true" ]]; then
     printf "%b" "${YELLOW}This is destructive and cannot be undone.${NC}\n"
@@ -2530,11 +2530,11 @@ cmd_cleanup() {
       return 0
     fi
   fi
-  echo ""
+
 
   # Step 1: Stop livesync container
   stop_container
-  echo ""
+
 
   # Step 2: Run livesync --drop to clean _ts_live_sync catalog and replication slot
   info "Running livesync --drop to clean internal state..."
@@ -2548,7 +2548,7 @@ cmd_cleanup() {
     --target "$TARGET" \
     --drop 2>&1 || warn "livesync --drop returned non-zero (may already be clean)"
   ok "Internal state cleaned"
-  echo ""
+
 
   # Step 3: Drop schema(s) on TARGET
   if [[ "$keep_schema" != "true" ]]; then
@@ -2560,7 +2560,7 @@ cmd_cleanup() {
   else
     info "Keeping schema(s) on TARGET (--keep-schema)"
   fi
-  echo ""
+
 
   # Step 4: Drop publication on SOURCE
   if [[ "$keep_publication" != "true" ]]; then
@@ -2570,12 +2570,12 @@ cmd_cleanup() {
   else
     info "Keeping publication on SOURCE (--keep-publication)"
   fi
-  echo ""
+
 
   ok "=========================================="
   ok "  Cleanup complete!"
   ok "=========================================="
-  echo ""
+
   info "To set up again, run:"
   info "  ./livesync.sh setup --source \"\$SOURCE\" --target \"\$TARGET\" --schema <name>"
 }
