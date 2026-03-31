@@ -743,6 +743,106 @@ else
 fi
 echo ""
 
+# ── 30b. Chunk-level reconcile design ────────────────────────────────────
+# Validates the key design decisions for chunk reconcile that we learned
+# from production debugging:
+#   1. TRUNCATE, not DROP (preserves TimescaleDB catalog)
+#   2. subscription_rel uses SOURCE chunk names, not TARGET names
+#   3. State reset to 'i' via UPDATE, not DELETE
+#   4. Chunks matched by time range, not by name
+echo -e "${YELLOW}30b. Chunk-level reconcile design${NC}"
+
+# TRUNCATE instead of DROP TABLE
+TOTAL=$((TOTAL + 1))
+if grep -q "TRUNCATE \${tgt_fqn}" "$SCRIPT"; then
+  PASS=$((PASS + 1))
+  echo -e "  ${GREEN}PASS${NC}  reconcile: uses TRUNCATE (preserves TimescaleDB catalog)"
+else
+  FAIL=$((FAIL + 1))
+  echo -e "  ${RED}FAIL${NC}  reconcile: should use TRUNCATE, not DROP TABLE"
+fi
+
+# No DROP TABLE on chunks
+TOTAL=$((TOTAL + 1))
+if ! grep -q 'DROP TABLE IF EXISTS \${chunk_fqn}' "$SCRIPT"; then
+  PASS=$((PASS + 1))
+  echo -e "  ${GREEN}PASS${NC}  reconcile: no DROP TABLE on chunks"
+else
+  FAIL=$((FAIL + 1))
+  echo -e "  ${RED}FAIL${NC}  reconcile: still uses DROP TABLE on chunks"
+fi
+
+# Uses SOURCE chunk name for subscription_rel cleanup
+TOTAL=$((TOTAL + 1))
+if grep -q "schemaname = '.\{0,5\}src_schema" "$SCRIPT" && grep -q "tablename = '.\{0,5\}src_name" "$SCRIPT"; then
+  PASS=$((PASS + 1))
+  echo -e "  ${GREEN}PASS${NC}  reconcile: cleans subscription_rel by SOURCE chunk name"
+else
+  FAIL=$((FAIL + 1))
+  echo -e "  ${RED}FAIL${NC}  reconcile: should use SOURCE chunk name for subscription_rel"
+fi
+
+# UPDATE state='i' instead of DELETE
+TOTAL=$((TOTAL + 1))
+if grep -q "SET state = 'i'" "$SCRIPT"; then
+  PASS=$((PASS + 1))
+  echo -e "  ${GREEN}PASS${NC}  reconcile: resets state to 'i' (not DELETE)"
+else
+  FAIL=$((FAIL + 1))
+  echo -e "  ${RED}FAIL${NC}  reconcile: should UPDATE state='i', not DELETE"
+fi
+
+# Chunks matched by time range (associative array keyed by range)
+TOTAL=$((TOTAL + 1))
+if grep -q "tgt_chunk_map" "$SCRIPT"; then
+  PASS=$((PASS + 1))
+  echo -e "  ${GREEN}PASS${NC}  reconcile: matches chunks by time range (tgt_chunk_map)"
+else
+  FAIL=$((FAIL + 1))
+  echo -e "  ${RED}FAIL${NC}  reconcile: should match chunks by time range"
+fi
+
+# MISMATCHED_CHUNKS encodes both target and source names
+TOTAL=$((TOTAL + 1))
+if grep -q 'MISMATCHED_CHUNKS.*tgt_fqn.*src_fqn' "$SCRIPT"; then
+  PASS=$((PASS + 1))
+  echo -e "  ${GREEN}PASS${NC}  reconcile: MISMATCHED_CHUNKS encodes tgt_fqn|src_fqn"
+else
+  FAIL=$((FAIL + 1))
+  echo -e "  ${RED}FAIL${NC}  reconcile: MISMATCHED_CHUNKS should encode both chunk names"
+fi
+
+# MISSING chunks encode table, range, and source name
+TOTAL=$((TOTAL + 1))
+if grep -q 'MISSING:.*table.*range_start.*range_end.*src_fqn' "$SCRIPT"; then
+  PASS=$((PASS + 1))
+  echo -e "  ${GREEN}PASS${NC}  reconcile: MISSING encodes table|range|src for chunk creation"
+else
+  FAIL=$((FAIL + 1))
+  echo -e "  ${RED}FAIL${NC}  reconcile: MISSING should encode table, range, and source name"
+fi
+
+# create_missing_chunk function exists
+TOTAL=$((TOTAL + 1))
+if grep -q "^create_missing_chunk()" "$SCRIPT"; then
+  PASS=$((PASS + 1))
+  echo -e "  ${GREEN}PASS${NC}  function defined: create_missing_chunk"
+else
+  FAIL=$((FAIL + 1))
+  echo -e "  ${RED}FAIL${NC}  function not defined: create_missing_chunk"
+fi
+
+# create_missing_chunk uses _timescaledb_functions.create_chunk
+TOTAL=$((TOTAL + 1))
+if grep -q "_timescaledb_functions.create_chunk" "$SCRIPT"; then
+  PASS=$((PASS + 1))
+  echo -e "  ${GREEN}PASS${NC}  create_missing_chunk: uses TimescaleDB internal API"
+else
+  FAIL=$((FAIL + 1))
+  echo -e "  ${RED}FAIL${NC}  create_missing_chunk: should use _timescaledb_functions.create_chunk"
+fi
+echo ""
+
 # ── 31. Script structure: all commands routed in main ────────────────────
 echo -e "${YELLOW}31. Script structure: all commands routed in main()${NC}"
 for cmd in setup start stop logs status check check-connectivity verify reconcile apply-indexes cleanup update-check; do
@@ -781,7 +881,7 @@ for func in mask_uri semver_compare fetch_latest_tag fetch_latest_pg_tag check_i
             pull_images start_container stop_container show_logs show_status \
             list_tables get_row_count get_table_checksum format_number verify_data \
             wait_and_verify drop_subscription clean_livesync_state truncate_tables \
-            is_hypertable get_chunk_info find_mismatched_chunks reconcile_chunks \
+            is_hypertable get_chunk_info find_mismatched_chunks reconcile_chunks create_missing_chunk \
             setup_logging usage; do
   TOTAL=$((TOTAL + 1))
   if grep -q "^${func}()" "$SCRIPT"; then
