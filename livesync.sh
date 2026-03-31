@@ -608,8 +608,11 @@ test_connectivity() {
       psql "$connstr" -c "SELECT current_database(), version();" 2>&1) && exit_code=0 || exit_code=$?
 
     if [[ $exit_code -eq 0 ]]; then
-      ok "${label} is reachable"
-      echo "$result" | head -5
+      # Extract database name and PG version for a clean one-liner
+      local db_name pg_ver
+      db_name=$(echo "$result" | grep -v "^-" | grep -v "current_database" | grep -v "^$" | grep -v "(1 row)" | head -1 | awk -F'|' '{gsub(/^ +| +$/,"",$1); print $1}')
+      pg_ver=$(echo "$result" | grep -oE "PostgreSQL [0-9]+\.[0-9]+" | head -1)
+      ok "${label} is reachable (${db_name}, ${pg_ver:-PostgreSQL})"
       return 0
     fi
 
