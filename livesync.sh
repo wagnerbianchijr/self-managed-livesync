@@ -929,7 +929,9 @@ sync_schema_post_data() {
   # Post-data DDL may contain harmless errors on TARGET:
   #   - "already exists" / "multiple primary keys" — from pre-data or create_hypertable()
   #   - "ONLY option not supported" — pg_dump uses ALTER TABLE ONLY for FKs,
-  #     but TimescaleDB hypertables don't support ONLY
+  #     but TimescaleDB hypertables don't support ONLY.
+  #     Known issue since 2018: https://github.com/timescale/timescaledb/issues/531
+  #     Also reported in 2024:  https://github.com/timescale/timescaledb/issues/7137
   local restore_output restore_exit
   local harmless_pattern="already exists|multiple primary keys|duplicate key value|ONLY option not supported"
   restore_output=$(psql "$target" -v ON_ERROR_STOP=0 -f "$dump_file" 2>&1) && restore_exit=0 || restore_exit=$?
