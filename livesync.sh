@@ -1625,7 +1625,9 @@ find_mismatched_chunks() {
     fi
 
     if [[ "$mismatch" == "true" ]]; then
-      MISMATCHED_CHUNKS+=("$tgt_fqn")
+      # Encode both TARGET and SOURCE chunk names: tgt_fqn|src_fqn
+      # subscription_rel uses SOURCE names, but we TRUNCATE the TARGET chunk
+      MISMATCHED_CHUNKS+=("${tgt_fqn}|${src_fqn}")
       mismatched=$((mismatched + 1))
       warn "    MISMATCH: SOURCE ${src_fqn} (${src_count}) vs TARGET ${tgt_fqn} (${tgt_count})"
     fi
@@ -1761,19 +1763,26 @@ reconcile_chunks() {
       continue
     fi
 
-    local chunk_fqn="$entry"
+    # Parse: tgt_fqn|src_fqn
+    local tgt_fqn="${entry%%|*}"
+    local src_fqn="${entry#*|}"
+    local src_schema="${src_fqn%%.*}"
+    local src_name="${src_fqn#*.}"
 
-    info "  Truncating chunk ${chunk_fqn} on TARGET..."
-    psql "$target" -c "TRUNCATE ${chunk_fqn};" 2>&1 || warn "  Could not truncate ${chunk_fqn}"
+    info "  Truncating TARGET chunk ${tgt_fqn}..."
+    psql "$target" -c "TRUNCATE ${tgt_fqn};" 2>&1 || warn "  Could not truncate ${tgt_fqn}"
 
-    # Clean livesync state using OID (subscription_rel uses rrelid, not schema/table name)
-    local deleted
-    deleted=$(psql "$target" -tAX -c "
-      DELETE FROM _ts_live_sync.subscription_rel
+    # subscription_rel stores SOURCE chunk names, not TARGET names.
+    # Reset state to 'i' (init) so livesync re-syncs this chunk.
+    local updated
+    updated=$(psql "$target" -tAX -c "
+      UPDATE _ts_live_sync.subscription_rel
+      SET state = 'i', lsn = '0/0', rows_copied = 0, bytes_copied = 0
       WHERE subname = '${subscription}'
-        AND rrelid = '${chunk_fqn}'::regclass;
-    " 2>/dev/null) || warn "  Could not clean state for ${chunk_fqn}"
-    info "  Cleaned ${deleted:-0} subscription_rel entry for ${chunk_fqn}"
+        AND schemaname = '${src_schema}'
+        AND tablename = '${src_name}';
+    " 2>/dev/null) || warn "  Could not reset state for ${src_fqn}"
+    info "  Reset subscription state for ${src_fqn} (${updated:-UPDATE 0})"
     dropped=$((dropped + 1))
   done
 
