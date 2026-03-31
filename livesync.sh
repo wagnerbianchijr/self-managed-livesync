@@ -61,10 +61,11 @@ setup_logging() {
 }
 
 # ─── Helpers ──────────────────────────────────────────────────────────────
-info()    { echo -e "${CYAN}[INFO]${NC}  $*"; }
-ok()      { echo -e "${GREEN}[OK]${NC}    $*"; }
-warn()    { echo -e "${YELLOW}[WARN]${NC}  $*"; }
-err()     { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+_ts()     { date '+%d/%b/%Y:%H:%M:%S'; }
+info()    { echo -e "[$(_ts)] ${CYAN}[INFO]${NC}  $*"; }
+ok()      { echo -e "[$(_ts)] ${GREEN}[OK]${NC}    $*"; }
+warn()    { echo -e "[$(_ts)] ${YELLOW}[WARN]${NC}  $*"; }
+err()     { echo -e "[$(_ts)] ${RED}[ERROR]${NC} $*" >&2; }
 die()     { err "$@"; exit 1; }
 
 # Mask password in a postgres:// URI for safe logging
