@@ -966,6 +966,28 @@ bash test_livesync.sh
 
 ---
 
+## Branch protection
+
+The `.github/workflows/pr-checks.yml` workflow gives every PR four status checks (syntax, ShellCheck, --help smoke tests, bogus-flag rejection). To make those checks **required for merge**, run the protection script once:
+
+```bash
+export GITHUB_TOKEN=ghp_xxxxxxxxxxxxxxxxxxxx   # token with `repo` scope
+./scripts/protect-main.sh
+```
+
+What it applies to `main`:
+
+- All four PR Checks jobs must pass before merge.
+- Branches must be up-to-date with `main` before merge (so checks run on the latest base).
+- PRs are required — no direct pushes to `main`, even for admins.
+- No approving review is required (sole-contributor friendly).
+- Conversation resolution is required.
+- Force pushes and deletion of `main` are blocked.
+
+The script is idempotent. To loosen any setting (e.g. require an approving review), edit the JSON payload at the top of `scripts/protect-main.sh` and re-run.
+
+---
+
 ## Troubleshooting
 
 ### Docker daemon not running
