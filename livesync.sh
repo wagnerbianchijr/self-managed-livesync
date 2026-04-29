@@ -255,6 +255,8 @@ COMMANDS
   verify              Compare row counts (and checksums) between SOURCE and TARGET.
   reconcile           Fix mismatched tables (chunk-level for hypertables).
   apply-indexes       Apply deferred indexes/constraints after data sync.
+  refresh-publication Pick up ALTER PUBLICATION ADD/DROP TABLE changes without
+                      restarting the livesync container.
   cutover             Wait for low lag, reset sequences via live-sync copy-sequences,
                       and stop the livesync container.
   cleanup             Remove livesync: stop container, drop state, schemas, publication.
@@ -286,7 +288,21 @@ SETUP OPTIONS
   --table-map <json>        Source-to-target table mapping (repeatable). Example:
                             '{"source":{"schema":"public","table":"a"},"target":{"schema":"public","table":"b"}}'
   --copy-data <bool>        Set to false to skip initial data copy (CDC-only). Default: true
+  --publish-dml <list>      Comma-separated subset of insert,update,delete,truncate.
+                            Default: all four. Maps to CREATE PUBLICATION ... WITH (publish = ...)
+  --publish-via-partition-root  ALTER PUBLICATION SET (publish_via_partition_root = true)
+                            after creation. Use for declarative partitioned tables.
+  --with-roles              Dump roles via pg_dumpall --roles-only and apply to TARGET
+                            (review first; includes hashed passwords)
+  --with-privileges         Export schema- and table-level GRANTs from SOURCE catalogs
+                            and apply to TARGET after data sync
+  --with-db-settings        Export ALTER DATABASE / ALTER ROLE settings from SOURCE
+                            catalogs (search_path, statement_timeout, etc.) and apply
+  --yes, -y                 Skip confirmation prompts for the --with-* helpers
   --dry-run                 Validate everything without making changes
+
+REFRESH-PUBLICATION OPTIONS
+  --env-file <path>         Path to .env file (default: ~/.live-sync.env)
 
 VERIFY OPTIONS
   --env-file <path>           Path to .env file (default: ~/.live-sync.env)
@@ -850,10 +866,12 @@ SQL
 }
 
 # ─── Publication ─────────────────────────────────────────────────────────────
-# create_publication SOURCE PUB_NAME SCHEMA1 [SCHEMA2 ...]
+# create_publication SOURCE PUB_NAME PUBLISH_DML PUBLISH_VIA_PARTITION_ROOT SCHEMA1 [SCHEMA2 ...]
+#   PUBLISH_DML: comma-separated subset of insert,update,delete,truncate (or empty for all)
+#   PUBLISH_VIA_PARTITION_ROOT: "true" to set publish_via_partition_root after creation
 create_publication() {
-  local source="$1" pub_name="$2"
-  shift 2
+  local source="$1" pub_name="$2" publish_dml="$3" via_root="$4"
+  shift 4
   local schemas=("$@")
 
   # Build comma-separated schema list for SQL
@@ -861,9 +879,19 @@ create_publication() {
   schema_list=$(IFS=','; echo "${schemas[*]}")
   schema_list="${schema_list//,/, }"
 
-  info "Creating publication '${pub_name}' for schema(s) '${schema_list}' on SOURCE..."
+  local with_clause=""
+  if [[ -n "$publish_dml" ]]; then
+    with_clause=" WITH (publish = '${publish_dml}')"
+  fi
 
-  psql "$source" -c "CREATE PUBLICATION ${pub_name} FOR TABLES IN SCHEMA ${schema_list};" > /dev/null
+  info "Creating publication '${pub_name}' for schema(s) '${schema_list}' on SOURCE${publish_dml:+ (publish=${publish_dml})}..."
+
+  psql "$source" -c "CREATE PUBLICATION ${pub_name} FOR TABLES IN SCHEMA ${schema_list}${with_clause};" > /dev/null
+
+  if [[ "$via_root" == "true" ]]; then
+    info "Setting publish_via_partition_root = true on '${pub_name}'..."
+    psql "$source" -c "ALTER PUBLICATION ${pub_name} SET (publish_via_partition_root = true);" > /dev/null
+  fi
 
   # Validate: count tables in the publication
   local pub_tables
@@ -871,6 +899,224 @@ create_publication() {
     SELECT count(*) FROM pg_publication_tables WHERE pubname = '${pub_name}';
   ") || pub_tables="?"
   ok "Publication '${pub_name}' created (${pub_tables} table(s) in schema(s): ${schema_list})"
+}
+
+# ─── Roles / privileges / DB settings export ────────────────────────────────
+# Each helper writes its SQL to ${DUMP_DIR}/<name>.sql, prints it for review,
+# and (optionally with --yes) applies it on TARGET.
+
+# Strip postgres / tsdbadmin / pg_* role definitions from a roles dump so the
+# managed TARGET doesn't reject them.
+_strip_system_roles() {
+  local file="$1"
+  sed -i.bak \
+    -e '/^CREATE ROLE postgres/,/^$/d' \
+    -e '/^CREATE ROLE tsdbadmin/,/^$/d' \
+    -e '/^CREATE ROLE pg_/,/^$/d' \
+    -e '/^ALTER ROLE postgres/d' \
+    -e '/^ALTER ROLE tsdbadmin/d' \
+    -e '/^ALTER ROLE pg_/d' \
+    -e '/^GRANT.* TO postgres/d' \
+    -e '/^GRANT.* TO tsdbadmin/d' \
+    -e '/^REVOKE.* FROM postgres/d' \
+    -e '/^REVOKE.* FROM tsdbadmin/d' \
+    "$file"
+  rm -f "${file}.bak"
+}
+
+dump_and_apply_roles() {
+  local source="$1" target="$2" skip_confirm="$3"
+
+  mkdir -p "$DUMP_DIR"
+  local out="${DUMP_DIR}/roles.sql"
+
+  info "Dumping roles from SOURCE via pg_dumpall --roles-only..."
+  if ! pg_dumpall --roles-only -d "$source" > "$out" 2>&1; then
+    err "pg_dumpall --roles-only failed. Output saved to ${out}"
+    return 1
+  fi
+
+  _strip_system_roles "$out"
+  ok "Roles dumped to ${out} (system roles stripped)"
+
+  warn "Roles dump includes hashed passwords. Review before applying:"
+  echo "  ${out}"
+
+  if [[ "$skip_confirm" != "true" && -t 0 ]]; then
+    local answer
+    read -rp "Apply roles to TARGET now? [y/N] " answer
+    case "${answer:-N}" in
+      [Yy]|[Yy][Ee][Ss]) ;;
+      *) info "Skipped applying roles. Apply later with: psql \"\$TARGET\" -f ${out}"; return 0 ;;
+    esac
+  fi
+
+  info "Applying roles to TARGET..."
+  psql "$target" -v ON_ERROR_STOP=0 -f "$out" > /dev/null 2>&1 \
+    || warn "Some roles failed to apply (likely already exist) — review manually"
+  ok "Roles applied to TARGET"
+}
+
+dump_and_apply_privileges() {
+  local source="$1" target="$2" skip_confirm="$3"
+  shift 3
+  local schemas=("$@")
+
+  mkdir -p "$DUMP_DIR"
+  local out="${DUMP_DIR}/privileges.sql"
+
+  local arr="ARRAY["
+  local first=true
+  for s in "${schemas[@]}"; do
+    if [[ "$first" == "true" ]]; then first=false; else arr+=","; fi
+    arr+="'${s}'"
+  done
+  arr+="]"
+
+  info "Generating GRANT statements from SOURCE catalogs..."
+
+  # Schema- and table-level privileges via aclexplode. Filters mirror the
+  # 2026-04-02 runbook §3.3.
+  psql "$source" -tAX > "$out" <<EOF
+-- Schema privileges
+SELECT 'GRANT ' || acl.privilege_type ||
+  ' ON SCHEMA ' || quote_ident(nspname) ||
+  ' TO ' || CASE WHEN acl.grantee = 0 THEN 'PUBLIC'
+    ELSE acl.grantee::regrole::text END ||
+  CASE WHEN acl.is_grantable THEN ' WITH GRANT OPTION' ELSE '' END || ';'
+FROM pg_namespace, LATERAL aclexplode(nspacl) AS acl
+WHERE nspacl IS NOT NULL
+  AND nspname = ANY(${arr})
+  AND nspname NOT IN ('pg_catalog', 'information_schema')
+  AND nspname NOT LIKE '_timescale%'
+  AND nspname NOT LIKE 'timescaledb%'
+  AND nspname NOT LIKE 'toolkit%'
+  AND acl.grantee::regrole::text NOT LIKE 'pg_%'
+  AND acl.grantee::regrole::text NOT LIKE 'timescaledb%'
+  AND acl.grantee::regrole::text NOT IN ('postgres')
+ORDER BY nspname;
+
+-- Table privileges
+SELECT 'GRANT ' || acl.privilege_type ||
+  ' ON TABLE ' || format('%I.%I', n.nspname, c.relname) ||
+  ' TO ' || CASE WHEN acl.grantee = 0 THEN 'PUBLIC'
+    ELSE acl.grantee::regrole::text END ||
+  CASE WHEN acl.is_grantable THEN ' WITH GRANT OPTION' ELSE '' END || ';'
+FROM pg_class c
+JOIN pg_namespace n ON c.relnamespace = n.oid,
+LATERAL aclexplode(relacl) AS acl
+WHERE relacl IS NOT NULL
+  AND relkind IN ('r', 'v', 'm', 'f', 'p')
+  AND n.nspname = ANY(${arr})
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND n.nspname NOT LIKE '_timescale%'
+  AND n.nspname NOT LIKE 'timescaledb%'
+  AND n.nspname NOT LIKE 'toolkit%'
+  AND acl.grantee::regrole::text NOT LIKE 'pg_%'
+  AND acl.grantee::regrole::text NOT LIKE 'timescaledb%'
+  AND acl.grantee::regrole::text NOT IN ('postgres')
+ORDER BY n.nspname, c.relname;
+EOF
+
+  ok "Privileges dumped to ${out}"
+
+  if [[ ! -s "$out" ]]; then
+    info "No privileges to apply (empty output)"
+    return 0
+  fi
+
+  if [[ "$skip_confirm" != "true" && -t 0 ]]; then
+    echo "  Preview:"
+    head -20 "$out" | sed 's/^/    /'
+    local answer
+    read -rp "Apply privileges to TARGET now? [Y/n] " answer
+    case "${answer:-Y}" in
+      [Yy]|[Yy][Ee][Ss]|"") ;;
+      *) info "Skipped. Apply later with: psql \"\$TARGET\" -f ${out}"; return 0 ;;
+    esac
+  fi
+
+  info "Applying privileges to TARGET..."
+  psql "$target" -v ON_ERROR_STOP=0 -f "$out" > /dev/null 2>&1 \
+    || warn "Some GRANTs failed (e.g. role missing on TARGET) — review manually"
+  ok "Privileges applied to TARGET"
+}
+
+dump_and_apply_db_settings() {
+  local source="$1" target="$2" skip_confirm="$3"
+
+  mkdir -p "$DUMP_DIR"
+  local out="${DUMP_DIR}/db_settings.sql"
+
+  local tgt_db
+  tgt_db=$(psql "$target" -tAX -c "SELECT current_database();" 2>/dev/null) || tgt_db=""
+  if [[ -z "$tgt_db" ]]; then
+    warn "Could not resolve TARGET database name — skipping db settings export"
+    return 1
+  fi
+
+  info "Generating ALTER DATABASE / ALTER ROLE statements from SOURCE catalogs..."
+
+  psql "$source" -tAX -v tgt_db="$tgt_db" > "$out" <<'EOF'
+WITH pairs AS (
+  SELECT
+    drs.setrole,
+    r.rolname,
+    split_part(s, '=', 1) AS guc,
+    CASE
+      WHEN substring(s FROM position('=' IN s) + 1) LIKE '"%"' THEN
+        replace(
+          substring(s FROM position('=' IN s) + 2 FOR length(s) - position('=' IN s) - 2),
+          '""', '"')
+      ELSE
+        substring(s FROM position('=' IN s) + 1)
+    END AS val
+  FROM pg_db_role_setting drs
+  JOIN pg_database d ON d.oid = drs.setdatabase
+  LEFT JOIN pg_roles r ON r.oid = drs.setrole,
+  LATERAL unnest(drs.setconfig) s
+  WHERE d.datname = current_database()
+    AND (drs.setrole = 0
+         OR (r.rolname NOT LIKE 'pg_%'
+             AND r.rolname NOT IN ('postgres', 'tsdbadmin')))
+)
+SELECT
+  CASE
+    WHEN setrole = 0 THEN
+      format('ALTER DATABASE %I SET %I = %L;', :'tgt_db', guc, val)
+    ELSE
+      format('ALTER ROLE %I IN DATABASE %I SET %I = %L;', rolname, :'tgt_db', guc, val)
+  END
+FROM pairs
+ORDER BY setrole, guc;
+EOF
+
+  ok "DB/role settings dumped to ${out}"
+
+  if [[ ! -s "$out" ]]; then
+    info "No database/role settings to apply"
+    return 0
+  fi
+
+  warn "Some settings (shared library paths, replication tuning) may not apply on a managed Tiger Cloud service."
+  warn "Review before applying:"
+  echo "  ${out}"
+
+  if [[ "$skip_confirm" != "true" && -t 0 ]]; then
+    echo "  Preview:"
+    head -20 "$out" | sed 's/^/    /'
+    local answer
+    read -rp "Apply DB/role settings to TARGET now? [y/N] " answer
+    case "${answer:-N}" in
+      [Yy]|[Yy][Ee][Ss]) ;;
+      *) info "Skipped. Apply later with: psql \"\$TARGET\" -f ${out}"; return 0 ;;
+    esac
+  fi
+
+  info "Applying DB/role settings to TARGET..."
+  psql "$target" -v ON_ERROR_STOP=0 -f "$out" > /dev/null 2>&1 \
+    || warn "Some settings failed to apply — review manually"
+  ok "DB/role settings applied to TARGET"
 }
 
 # ─── Replica identity ───────────────────────────────────────────────────────
@@ -1497,6 +1743,12 @@ cmd_setup() {
   COPY_DATA=""
   SKIP_REPLICA_IDENTITY=false
   SKIP_IDENTITY_RELAX=false
+  WITH_ROLES=false
+  WITH_PRIVILEGES=false
+  WITH_DB_SETTINGS=false
+  PUBLISH_DML=""
+  PUBLISH_VIA_PARTITION_ROOT=false
+  YES=false
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -1511,6 +1763,11 @@ cmd_setup() {
       --table-sync-workers) TABLE_SYNC_WORKERS="$2"; shift 2 ;;
       --table-map)        TABLE_MAPS+=("$2");   shift 2 ;;
       --copy-data)        COPY_DATA="$2";       shift 2 ;;
+      --publish-dml)      PUBLISH_DML="$2";     shift 2 ;;
+      --publish-via-partition-root) PUBLISH_VIA_PARTITION_ROOT=true; shift ;;
+      --with-roles)       WITH_ROLES=true;      shift ;;
+      --with-privileges)  WITH_PRIVILEGES=true; shift ;;
+      --with-db-settings) WITH_DB_SETTINGS=true; shift ;;
       --skip-guc-config)  SKIP_GUC=true;        shift ;;
       --skip-publication) SKIP_PUB=true;        shift ;;
       --skip-dump-restore|--skip-schema-sync) SKIP_SCHEMA=true; shift ;;
@@ -1520,6 +1777,7 @@ cmd_setup() {
       --skip-hypertable-creation) SKIP_HYPERTABLE=true; shift ;;
       --skip-replica-identity)  SKIP_REPLICA_IDENTITY=true;  shift ;;
       --skip-identity-relax)    SKIP_IDENTITY_RELAX=true;    shift ;;
+      --yes|-y)             YES=true;                shift ;;
       --dry-run)            DRY_RUN=true;            shift ;;
       -h|--help)            usage ;;
       *)                    die "Unknown option: $1" ;;
@@ -1607,15 +1865,25 @@ cmd_setup() {
   
   fi
 
+  # Step 5.5: Optional roles dump (must run before objects are created so role
+  # references in privileges/db-settings resolve)
+  if [[ "$WITH_ROLES" == "true" ]]; then
+    if [[ "$DRY_RUN" == "true" ]]; then
+      info "[dry-run] Would dump roles via pg_dumpall --roles-only and apply to TARGET"
+    else
+      dump_and_apply_roles "$SOURCE" "$TARGET" "$YES"
+    fi
+  fi
+
   # Step 6: Create publication
   if [[ "$SKIP_PUB" == "true" ]]; then
     info "Skipping publication creation (--skip-publication)"
 
   elif [[ "$DRY_RUN" == "true" ]]; then
-    info "[dry-run] Would create publication '${PUBLICATION}' for schema(s): ${schemas_display}"
+    info "[dry-run] Would create publication '${PUBLICATION}' for schema(s): ${schemas_display}${PUBLISH_DML:+ (publish=${PUBLISH_DML})}${PUBLISH_VIA_PARTITION_ROOT:+ (publish_via_partition_root=true)}"
 
   else
-    create_publication "$SOURCE" "$PUBLICATION" "${SCHEMAS[@]}"
+    create_publication "$SOURCE" "$PUBLICATION" "$PUBLISH_DML" "$PUBLISH_VIA_PARTITION_ROOT" "${SCHEMAS[@]}"
 
   fi
 
@@ -1719,6 +1987,21 @@ cmd_setup() {
         info "Non-interactive terminal. Apply indexes later with:"
         info "  ./livesync.sh apply-indexes"
       fi
+    fi
+
+    # Step 11: Optional privileges + db-settings export (after objects exist on TARGET)
+    if [[ "$WITH_PRIVILEGES" == "true" ]]; then
+      info "=========================================="
+      info "  Post-Sync: Privileges"
+      info "=========================================="
+      dump_and_apply_privileges "$SOURCE" "$TARGET" "$YES" "${SCHEMAS[@]}"
+    fi
+
+    if [[ "$WITH_DB_SETTINGS" == "true" ]]; then
+      info "=========================================="
+      info "  Post-Sync: Database / Role Settings"
+      info "=========================================="
+      dump_and_apply_db_settings "$SOURCE" "$TARGET" "$YES"
     fi
 
     ok "=========================================="
@@ -2766,6 +3049,36 @@ cmd_apply_indexes() {
   fi
 }
 
+# ─── Command: refresh-publication ──────────────────────────────────────────
+# Wraps `live-sync refresh-publication` so changes from
+# ALTER PUBLICATION … ADD/DROP TABLE are picked up without restarting the
+# main container.
+cmd_refresh_publication() {
+  local env_file="$DEFAULT_ENV_FILE"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --env-file) env_file="$2"; shift 2 ;;
+      -h|--help)  usage ;;
+      *)          die "Unknown option: $1" ;;
+    esac
+  done
+
+  load_env_file "$env_file"
+
+  info "Running live-sync refresh-publication for subscription '${SUBSCRIPTION}'..."
+  if ! docker run --rm \
+      --name "${CONTAINER_NAME}-refresh-publication" \
+      --network host \
+      "$LIVESYNC_IMAGE" refresh-publication \
+      --subscription "$SUBSCRIPTION" \
+      --source "$SOURCE" \
+      --target "$TARGET" 2>&1; then
+    die "live-sync refresh-publication failed"
+  fi
+  ok "Publication refresh complete"
+}
+
 # ─── Cutover helpers ────────────────────────────────────────────────────────
 
 # Convert a pretty size like "1MB", "512kB", "2GB" to bytes. Returns the input
@@ -3066,6 +3379,7 @@ main() {
     verify)              cmd_verify "$@" ;;
     reconcile)           cmd_reconcile "$@" ;;
     apply-indexes)       cmd_apply_indexes "$@" ;;
+    refresh-publication) cmd_refresh_publication "$@" ;;
     cutover)             cmd_cutover "$@" ;;
     cleanup)             cmd_cleanup "$@" ;;
     update-check)   cmd_update_check "$@" ;;
