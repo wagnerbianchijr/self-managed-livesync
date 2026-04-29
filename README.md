@@ -1,5 +1,9 @@
 # livesync.sh
 
+[![Version](https://img.shields.io/badge/version-v1.0-blue)](https://github.com/wagnerbianchijr/self-managed-livesync/releases/tag/v1.0)
+
+**Version**: v1.0 — see [Releases](https://github.com/wagnerbianchijr/self-managed-livesync/releases) for changelog.
+
 Automated setup and management for [TimescaleDB Live-Sync](https://docs.timescale.com/migrate/latest/live-migration/) (logical replication) between a self-managed PostgreSQL source and a TimescaleDB target.
 
 This single-file Bash script handles the full lifecycle: prerequisite installation, database configuration, schema migration, Docker container management, and post-migration data verification.
@@ -37,6 +41,7 @@ This single-file Bash script handles the full lifecycle: prerequisite installati
 - [Environment File](#environment-file)
 - [Docker Images](#docker-images)
 - [Testing](#testing)
+- [Changelog](#changelog)
 - [Troubleshooting](#troubleshooting)
 
 ---
@@ -985,6 +990,42 @@ What it applies to `main`:
 - Force pushes and deletion of `main` are blocked.
 
 The script is idempotent. To loosen any setting (e.g. require an approving review), edit the JSON payload at the top of `scripts/protect-main.sh` and re-run.
+
+---
+
+## Changelog
+
+### v1.0
+
+First tagged release. Aligns with the 2026-04-02 Tiger Cloud LiveSync runbook.
+
+**Cutover correctness**
+
+- `max_wal_senders` and `max_replication_slots` raised from 10 → 30
+- New `max_locks_per_transaction = 1200` (large schemas hit the lock ceiling at the old default)
+- `--table-sync-workers`, `--table-map`, `--copy-data` flags forwarded to the live-sync container
+- New `cutover` subcommand: lag-watch → `live-sync copy-sequences` → stop container
+
+**CDC correctness**
+
+- `ensure_replica_identity` for non-PK tables, with `timescaledb_pre_restore` / `timescaledb_post_restore` wrap for compressed hypertables
+- `GENERATED ALWAYS AS IDENTITY` columns auto-relaxed to `BY DEFAULT` during setup, restored to `ALWAYS` on cutover
+
+**Post-sync completeness**
+
+- Opt-in `--with-roles`, `--with-privileges`, `--with-db-settings`
+- Publication tuning: `--publish-dml`, `--publish-via-partition-root`
+- New `refresh-publication` subcommand for picking up `ALTER PUBLICATION ADD/DROP TABLE` without restarting the container
+
+**Reliability**
+
+- `wait_and_verify` now tracks TARGET row counts as a progress signal, failing loudly without running verify when the sync is genuinely stalled (no more misleading 0-vs-N row diffs from a half-loaded TARGET)
+- Tunable via `LIVESYNC_MAX_WAIT` and `LIVESYNC_STUCK_THRESHOLD` env vars
+
+**Tooling**
+
+- GitHub Actions PR Checks workflow: bash syntax, ShellCheck (errors only), `--help` smoke tests, bogus-flag rejection
+- `scripts/protect-main.sh` to apply branch protection via the API (requires GitHub Pro for private repos)
 
 ---
 
