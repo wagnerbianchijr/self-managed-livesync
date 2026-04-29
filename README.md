@@ -822,6 +822,19 @@ The file is created with `chmod 600` (owner read/write only) since it contains d
 
 Use `--env-file <path>` on any command to specify a different location.
 
+### Tuning the post-sync wait
+
+Two environment variables control how `setup` waits for the initial sync to complete before running data verification:
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `LIVESYNC_MAX_WAIT` | `600` | Total seconds to wait for all relations to reach the `r` (ready) state. |
+| `LIVESYNC_STUCK_THRESHOLD` | `300` | Seconds with no progress (no change in pending count, no state transitions, no growth in TARGET row totals) before the script declares the sync stuck and skips verification. |
+
+Progress is detected by polling three signals every 10s and resetting the stuck timer if any of them change: the count of non-`r` relations in `_ts_live_sync.subscription_rel`, the per-state breakdown, and the sum of `count(*)` on TARGET across the still-syncing relations. Hypertables that stay in `finalize` state for minutes while chunk data continues to stream in are correctly recognised as making progress.
+
+If the wait times out or stalls, `setup` exits non-zero **without** running data verification — a stalled sync would otherwise produce a misleading "0 rows on target" diff. Investigate with `./livesync.sh logs --errors` and increase `LIVESYNC_MAX_WAIT` if your dataset legitimately needs more time.
+
 ---
 
 ## Docker Images
