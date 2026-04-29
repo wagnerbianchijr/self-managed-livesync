@@ -168,6 +168,8 @@ Full setup: prerequisites check, GUC configuration, publication creation, schema
 | `--skip-update-check` | | Skip Docker image version check |
 | `--skip-verify` | | Skip automatic data verification after sync |
 | `--skip-hypertable-creation` | | Skip automatic hypertable creation on TARGET |
+| `--skip-replica-identity` | | Skip ensuring `REPLICA IDENTITY` on SOURCE tables without a primary key. UPDATE/DELETE replication will fail without this for non-PK tables. |
+| `--skip-identity-relax` | | Skip relaxing `GENERATED ALWAYS AS IDENTITY` columns to `BY DEFAULT` on both ends. CDC UPDATE replication fails without this when ALWAYS columns are present. |
 | `--defer-indexes` | | Defer secondary indexes and FK constraints until after data sync |
 | `--table-sync-workers <n>` | live-sync default (4) | Parallel workers for the initial table sync. Higher values trade target IOPS for throughput. |
 | `--table-map <json>` | | Source-to-target table mapping. Repeatable. Example: `'{"source":{"schema":"public","table":"a"},"target":{"schema":"public","table":"b"}}'` |
@@ -507,6 +509,7 @@ Perform the cutover from SOURCE to TARGET: wait for replication lag to drain, re
 | `--lag-threshold <size>` | `1MB` | Wait until replication lag drops below this size. Accepts plain bytes or `kB`/`MB`/`GB`. |
 | `--max-wait <seconds>` | `600` | Abort if lag does not reach the threshold in this many seconds. |
 | `--skip-lag-wait` | | Skip the lag-watch step entirely. |
+| `--skip-identity-restore` | | Skip restoring `GENERATED ALWAYS` on TARGET (only relevant if setup ran the auto-relax). |
 | `--yes`, `-y` | | Skip confirmation prompt. |
 | `--env-file <path>` | `~/.live-sync.env` | Path to environment file. |
 
@@ -515,6 +518,7 @@ Perform the cutover from SOURCE to TARGET: wait for replication lag to drain, re
 1. **Lag watch** — polls `pg_current_wal_flush_lsn() - confirmed_flush_lsn` against the `live_sync_*` logical replication slot on SOURCE every 5 seconds until the lag drops below `--lag-threshold` or `--max-wait` is hit.
 2. **Sequence reset** — runs `live-sync copy-sequences` against `$SUBSCRIPTION` so identity/serial columns on TARGET pick up where SOURCE left off. **Critical**: skipping this step causes primary key collisions after cutover.
 3. **Stop livesync** — stops and removes the livesync container so no further changes flow from SOURCE.
+4. **Restore `GENERATED ALWAYS`** — if `setup` recorded any `GENERATED ALWAYS AS IDENTITY` columns in `${DUMP_DIR}/generated_always.tsv`, re-applies `SET GENERATED ALWAYS` on TARGET so the post-cutover schema matches the original SOURCE constraints.
 
 After cutover succeeds, update your application's connection string to point at TARGET. Run `cleanup` later (after a confidence period) to drop the publication and replication slot.
 
