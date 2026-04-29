@@ -23,6 +23,7 @@ This single-file Bash script handles the full lifecycle: prerequisite installati
   - [verify](#verify)
   - [reconcile](#reconcile)
   - [apply-indexes](#apply-indexes)
+  - [cutover](#cutover)
   - [cleanup](#cleanup)
   - [update-check](#update-check)
 - [Global Options](#global-options)
@@ -168,6 +169,9 @@ Full setup: prerequisites check, GUC configuration, publication creation, schema
 | `--skip-verify` | | Skip automatic data verification after sync |
 | `--skip-hypertable-creation` | | Skip automatic hypertable creation on TARGET |
 | `--defer-indexes` | | Defer secondary indexes and FK constraints until after data sync |
+| `--table-sync-workers <n>` | live-sync default (4) | Parallel workers for the initial table sync. Higher values trade target IOPS for throughput. |
+| `--table-map <json>` | | Source-to-target table mapping. Repeatable. Example: `'{"source":{"schema":"public","table":"a"},"target":{"schema":"public","table":"b"}}'` |
+| `--copy-data <bool>` | `true` | Set to `false` to skip the initial data copy (CDC-only mode, useful for dry runs). |
 | `--dry-run` | | Validate everything without making changes |
 
 **Example with all skip flags (re-running after partial setup):**
@@ -490,6 +494,45 @@ If a cached post-data dump exists (from the setup run), it is applied directly. 
 
 ---
 
+### cutover
+
+Perform the cutover from SOURCE to TARGET: wait for replication lag to drain, reset sequences on TARGET, then stop the livesync container so the application can switch its connection string.
+
+```bash
+./livesync.sh cutover [options]
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--lag-threshold <size>` | `1MB` | Wait until replication lag drops below this size. Accepts plain bytes or `kB`/`MB`/`GB`. |
+| `--max-wait <seconds>` | `600` | Abort if lag does not reach the threshold in this many seconds. |
+| `--skip-lag-wait` | | Skip the lag-watch step entirely. |
+| `--yes`, `-y` | | Skip confirmation prompt. |
+| `--env-file <path>` | `~/.live-sync.env` | Path to environment file. |
+
+**How it works:**
+
+1. **Lag watch** — polls `pg_current_wal_flush_lsn() - confirmed_flush_lsn` against the `live_sync_*` logical replication slot on SOURCE every 5 seconds until the lag drops below `--lag-threshold` or `--max-wait` is hit.
+2. **Sequence reset** — runs `live-sync copy-sequences` against `$SUBSCRIPTION` so identity/serial columns on TARGET pick up where SOURCE left off. **Critical**: skipping this step causes primary key collisions after cutover.
+3. **Stop livesync** — stops and removes the livesync container so no further changes flow from SOURCE.
+
+After cutover succeeds, update your application's connection string to point at TARGET. Run `cleanup` later (after a confidence period) to drop the publication and replication slot.
+
+**Examples:**
+
+```bash
+# Full cutover with default lag threshold (1MB) and 10-minute max wait
+./livesync.sh cutover --yes
+
+# Tighter threshold, longer wait
+./livesync.sh cutover --lag-threshold 64kB --max-wait 1800 --yes
+
+# Skip the lag wait if you've already verified it manually
+./livesync.sh cutover --skip-lag-wait --yes
+```
+
+---
+
 ### cleanup
 
 Remove all livesync resources: stop the container, clean internal state and replication slot, drop schemas on TARGET, and drop the publication on SOURCE.
@@ -732,7 +775,7 @@ Use `--dry-run` to validate the entire setup without making any changes:
 ...
 
 [INFO]  [dry-run] Would write env file to /home/user/.live-sync.env
-[INFO]  [dry-run] Would configure SOURCE GUCs (wal_level=logical, max_wal_senders=10, etc.)
+[INFO]  [dry-run] Would configure SOURCE GUCs (wal_level=logical, max_wal_senders=30, max_replication_slots=30, max_locks_per_transaction=1200, wal_sender_timeout=0)
 [INFO]  [dry-run] Would create publication 'tiger_livesync_pub' for schema(s): public
 [INFO]  [dry-run] Would dump schema(s) 'public' from SOURCE and restore to TARGET
 [INFO]  [dry-run] Would start livesync with image timescale/live-sync:v0.13.0

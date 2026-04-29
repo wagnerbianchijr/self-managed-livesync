@@ -255,6 +255,8 @@ COMMANDS
   verify              Compare row counts (and checksums) between SOURCE and TARGET.
   reconcile           Fix mismatched tables (chunk-level for hypertables).
   apply-indexes       Apply deferred indexes/constraints after data sync.
+  cutover             Wait for low lag, reset sequences via live-sync copy-sequences,
+                      and stop the livesync container.
   cleanup             Remove livesync: stop container, drop state, schemas, publication.
   update-check        Check Docker Hub for newer image versions.
 
@@ -278,6 +280,10 @@ SETUP OPTIONS
   --skip-verify             Skip automatic data verification after sync
   --skip-hypertable-creation  Skip automatic hypertable creation on TARGET
   --defer-indexes           Defer secondary indexes and FK constraints until after data sync
+  --table-sync-workers <n>  Parallel workers for initial table sync (live-sync default: 4)
+  --table-map <json>        Source-to-target table mapping (repeatable). Example:
+                            '{"source":{"schema":"public","table":"a"},"target":{"schema":"public","table":"b"}}'
+  --copy-data <bool>        Set to false to skip initial data copy (CDC-only). Default: true
   --dry-run                 Validate everything without making changes
 
 VERIFY OPTIONS
@@ -306,6 +312,16 @@ CLEANUP OPTIONS
 
 START OPTIONS
   --env-file <path>         Path to .env file (default: ~/.live-sync.env)
+
+CUTOVER OPTIONS
+  --env-file <path>         Path to .env file (default: ~/.live-sync.env)
+  --lag-threshold <size>    Wait until replication lag drops below this size before
+                            resetting sequences (default: 1MB; accepts B, kB, MB, GB)
+  --max-wait <seconds>      Abort if lag does not reach the threshold in this many
+                            seconds (default: 600)
+  --skip-lag-wait           Skip the lag-watch step (use only if you've already
+                            verified lag elsewhere)
+  --yes, -y                 Skip confirmation prompt
 
 LOGS OPTIONS
   --follow                  Follow log output (default: tail last 200 lines)
@@ -808,9 +824,10 @@ configure_source_gucs() {
 
   psql "$source" > /dev/null <<'SQL'
 ALTER SYSTEM SET wal_level = 'logical';
-ALTER SYSTEM SET max_wal_senders = 10;
+ALTER SYSTEM SET max_wal_senders = 30;
 ALTER SYSTEM SET wal_sender_timeout = 0;
-ALTER SYSTEM SET max_replication_slots = 10;
+ALTER SYSTEM SET max_replication_slots = 30;
+ALTER SYSTEM SET max_locks_per_transaction = 1200;
 SQL
 
   warn "GUC changes applied. A PostgreSQL restart is required for wal_level to take effect."
@@ -820,12 +837,13 @@ SQL
   read -rp "Press ENTER after PostgreSQL has been restarted (or Ctrl+C to abort)..."
 
   info "Verifying GUC values..."
-  local wal_level max_senders max_slots wal_timeout
+  local wal_level max_senders max_slots wal_timeout max_locks
   wal_level=$(psql "$source" -tAX -c "SHOW wal_level;")
   max_senders=$(psql "$source" -tAX -c "SHOW max_wal_senders;")
   max_slots=$(psql "$source" -tAX -c "SHOW max_replication_slots;")
   wal_timeout=$(psql "$source" -tAX -c "SHOW wal_sender_timeout;")
-  ok "wal_level=${wal_level}, max_wal_senders=${max_senders}, max_replication_slots=${max_slots}, wal_sender_timeout=${wal_timeout}"
+  max_locks=$(psql "$source" -tAX -c "SHOW max_locks_per_transaction;")
+  ok "wal_level=${wal_level}, max_wal_senders=${max_senders}, max_replication_slots=${max_slots}, wal_sender_timeout=${wal_timeout}, max_locks_per_transaction=${max_locks}"
 }
 
 # ─── Publication ─────────────────────────────────────────────────────────────
@@ -1083,6 +1101,15 @@ write_env_file() {
   local schemas_csv
   schemas_csv=$(IFS=','; echo "${SCHEMAS[*]}")
 
+  # TABLE_MAPS is an array of JSON strings. Join with newlines and base64 to
+  # survive shell quoting; load_env_file decodes it back.
+  local table_maps_b64=""
+  if [[ ${#TABLE_MAPS[@]} -gt 0 ]]; then
+    local joined
+    joined=$(printf '%s\n' "${TABLE_MAPS[@]}")
+    table_maps_b64=$(printf '%s' "$joined" | base64 | tr -d '\n')
+  fi
+
   cat > "$env_file" <<EOF
 export SOURCE=${SOURCE}
 export TARGET=${TARGET}
@@ -1095,6 +1122,9 @@ export LIVESYNC_REPO=${LIVESYNC_REPO:-$DEFAULT_LIVESYNC_REPO}
 export LIVESYNC_TAG=${LIVESYNC_TAG:-$DEFAULT_LIVESYNC_TAG}
 export PG_REPO=${PG_REPO:-$DEFAULT_PG_REPO}
 export PG_TAG=${PG_TAG:-$DEFAULT_PG_TAG}
+export TABLE_SYNC_WORKERS=${TABLE_SYNC_WORKERS:-}
+export COPY_DATA=${COPY_DATA:-}
+export TABLE_MAPS_B64=${table_maps_b64}
 EOF
 
   chmod 600 "$env_file"
@@ -1117,6 +1147,19 @@ load_env_file() {
   # Convert comma-separated SCHEMAS string back into a bash array
   if [[ -n "${SCHEMAS:-}" ]]; then
     IFS=',' read -ra SCHEMAS <<< "$SCHEMAS"
+  fi
+
+  # Decode base64-encoded TABLE_MAPS_B64 (newline-separated JSON entries) into the TABLE_MAPS array
+  TABLE_MAPS=()
+  if [[ -n "${TABLE_MAPS_B64:-}" ]]; then
+    local decoded
+    decoded=$(printf '%s' "$TABLE_MAPS_B64" | base64 -d 2>/dev/null) || decoded=""
+    if [[ -n "$decoded" ]]; then
+      while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        TABLE_MAPS+=("$line")
+      done <<< "$decoded"
+    fi
   fi
 
   ok "Loaded environment from ${env_file}"
@@ -1148,6 +1191,20 @@ start_container() {
   # Remove stale stopped container with the same name (if any)
   docker rm "$CONTAINER_NAME" 2>/dev/null || true
 
+  # Build optional argv tail from globals: TABLE_SYNC_WORKERS, COPY_DATA, TABLE_MAPS[]
+  local extra_args=()
+  if [[ -n "${TABLE_SYNC_WORKERS:-}" ]]; then
+    extra_args+=("--table-sync-workers" "$TABLE_SYNC_WORKERS")
+  fi
+  if [[ -n "${COPY_DATA:-}" ]]; then
+    extra_args+=("--copy-data" "$COPY_DATA")
+  fi
+  if [[ ${#TABLE_MAPS[@]} -gt 0 ]]; then
+    for tm in "${TABLE_MAPS[@]}"; do
+      extra_args+=("--table-map" "$tm")
+    done
+  fi
+
   docker run -d \
     --name "$CONTAINER_NAME" \
     --network host \
@@ -1155,7 +1212,8 @@ start_container() {
     --publication "$publication" \
     --subscription "$subscription" \
     --source "$source" \
-    --target "$target" > /dev/null
+    --target "$target" \
+    ${extra_args[@]+"${extra_args[@]}"} > /dev/null
 
   sleep 3
 
@@ -1233,6 +1291,9 @@ cmd_setup() {
   LIVESYNC_TAG="$DEFAULT_LIVESYNC_TAG"
   PG_REPO="$DEFAULT_PG_REPO"
   PG_TAG="$DEFAULT_PG_TAG"
+  TABLE_SYNC_WORKERS=""
+  TABLE_MAPS=()
+  COPY_DATA=""
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -1244,6 +1305,9 @@ cmd_setup() {
       --livesync-image)   LIVESYNC_IMAGE="$2";  shift 2 ;;
       --pg-image)         PG_IMAGE="$2";        shift 2 ;;
       --env-file)         ENV_FILE="$2";        shift 2 ;;
+      --table-sync-workers) TABLE_SYNC_WORKERS="$2"; shift 2 ;;
+      --table-map)        TABLE_MAPS+=("$2");   shift 2 ;;
+      --copy-data)        COPY_DATA="$2";       shift 2 ;;
       --skip-guc-config)  SKIP_GUC=true;        shift ;;
       --skip-publication) SKIP_PUB=true;        shift ;;
       --skip-dump-restore|--skip-schema-sync) SKIP_SCHEMA=true; shift ;;
@@ -1331,7 +1395,7 @@ cmd_setup() {
     info "Skipping GUC configuration (--skip-guc-config)"
   
   elif [[ "$DRY_RUN" == "true" ]]; then
-    info "[dry-run] Would configure SOURCE GUCs (wal_level=logical, max_wal_senders=10, etc.)"
+    info "[dry-run] Would configure SOURCE GUCs (wal_level=logical, max_wal_senders=30, max_replication_slots=30, max_locks_per_transaction=1200, wal_sender_timeout=0)"
   
   else
     configure_source_gucs "$SOURCE"
@@ -2477,6 +2541,134 @@ cmd_apply_indexes() {
   fi
 }
 
+# ─── Cutover helpers ────────────────────────────────────────────────────────
+
+# Convert a pretty size like "1MB", "512kB", "2GB" to bytes. Returns the input
+# unchanged if it's already a plain integer. Case-insensitive.
+to_bytes() {
+  local v="$1"
+  if [[ "$v" =~ ^[0-9]+$ ]]; then
+    echo "$v"
+    return
+  fi
+  local num unit
+  num=$(echo "$v" | sed -E 's/[^0-9].*$//')
+  unit=$(echo "$v" | sed -E 's/^[0-9]+//' | tr '[:upper:]' '[:lower:]')
+  case "$unit" in
+    b|"")    echo "$num" ;;
+    kb|k)    echo "$((num * 1024))" ;;
+    mb|m)    echo "$((num * 1024 * 1024))" ;;
+    gb|g)    echo "$((num * 1024 * 1024 * 1024))" ;;
+    *)       die "Unrecognized size unit in '${v}' (expected B, kB, MB, GB)" ;;
+  esac
+}
+
+# Read current replication lag in bytes from SOURCE. Returns "" if no live_sync slot.
+get_replication_lag_bytes() {
+  local source="$1"
+  psql "$source" -tAX -c "
+    SELECT (pg_current_wal_flush_lsn() - confirmed_flush_lsn)::bigint
+    FROM pg_replication_slots
+    WHERE slot_name LIKE 'live_sync_%' AND slot_type = 'logical'
+    ORDER BY 1 DESC
+    LIMIT 1;
+  " 2>/dev/null
+}
+
+# ─── Command: cutover ──────────────────────────────────────────────────────
+cmd_cutover() {
+  local env_file="$DEFAULT_ENV_FILE"
+  local lag_threshold="1MB"
+  local max_wait=600
+  local skip_lag_wait=false
+  local skip_confirm=false
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --env-file)         env_file="$2";       shift 2 ;;
+      --lag-threshold)    lag_threshold="$2";  shift 2 ;;
+      --max-wait)         max_wait="$2";       shift 2 ;;
+      --skip-lag-wait)    skip_lag_wait=true;  shift ;;
+      --yes|-y)           skip_confirm=true;   shift ;;
+      -h|--help)          usage ;;
+      *)                  die "Unknown option: $1" ;;
+    esac
+  done
+
+  load_env_file "$env_file"
+
+  info "=========================================="
+  info "  Live-Sync Cutover"
+  info "=========================================="
+  info "SOURCE:        $(mask_uri "$SOURCE")"
+  info "TARGET:        $(mask_uri "$TARGET")"
+  info "SUBSCRIPTION:  ${SUBSCRIPTION}"
+  info "LAG THRESHOLD: ${lag_threshold}"
+  info "MAX WAIT:      ${max_wait}s"
+
+  if [[ "$skip_confirm" != "true" ]]; then
+    printf "%b" "${YELLOW}Cutover will reset sequences on TARGET and stop the livesync container.${NC}\n"
+    printf "%b" "${YELLOW}Stop application writes to SOURCE before continuing.${NC}\n"
+    read -rp "Continue? (y/N) " confirm
+    if [[ ! "$confirm" =~ ^[Yy] ]]; then
+      info "Aborted"
+      return 0
+    fi
+  fi
+
+  # Step 1: Lag watch
+  if [[ "$skip_lag_wait" == "true" ]]; then
+    info "Skipping lag wait (--skip-lag-wait)"
+  else
+    local threshold_bytes
+    threshold_bytes=$(to_bytes "$lag_threshold")
+    info "Waiting for replication lag to drop below ${lag_threshold} (${threshold_bytes} bytes)..."
+
+    local elapsed=0
+    local interval=5
+    while :; do
+      local lag
+      lag=$(get_replication_lag_bytes "$SOURCE")
+      if [[ -z "$lag" ]]; then
+        warn "No live_sync_* logical replication slot found on SOURCE — skipping lag wait"
+        break
+      fi
+      if [[ "$lag" -le "$threshold_bytes" ]]; then
+        ok "Replication lag is ${lag} bytes (threshold ${threshold_bytes})"
+        break
+      fi
+      if [[ "$elapsed" -ge "$max_wait" ]]; then
+        die "Replication lag still ${lag} bytes after ${max_wait}s — aborting cutover. Re-run with a larger --max-wait or --skip-lag-wait."
+      fi
+      info "  lag=${lag} bytes  elapsed=${elapsed}s — sleeping ${interval}s"
+      sleep "$interval"
+      elapsed=$((elapsed + interval))
+    done
+  fi
+
+  # Step 2: Sequence reset via live-sync copy-sequences
+  info "Running live-sync copy-sequences to advance sequences on TARGET..."
+  if ! docker run --rm \
+      --name "${CONTAINER_NAME}-copy-sequences" \
+      --network host \
+      "$LIVESYNC_IMAGE" copy-sequences \
+      --subscription "$SUBSCRIPTION" \
+      --source "$SOURCE" \
+      --target "$TARGET" 2>&1; then
+    die "live-sync copy-sequences failed. Sequences NOT reset — aborting before stopping the container."
+  fi
+  ok "Sequences reset on TARGET"
+
+  # Step 3: Stop livesync container
+  stop_container
+
+  ok "=========================================="
+  ok "  Cutover complete!"
+  ok "=========================================="
+  info "Update your application connection strings to point at TARGET:"
+  info "  $(mask_uri "$TARGET")"
+}
+
 # ─── Command: cleanup ──────────────────────────────────────────────────────
 cmd_cleanup() {
   local env_file="$DEFAULT_ENV_FILE"
@@ -2626,6 +2818,7 @@ main() {
     verify)              cmd_verify "$@" ;;
     reconcile)           cmd_reconcile "$@" ;;
     apply-indexes)       cmd_apply_indexes "$@" ;;
+    cutover)             cmd_cutover "$@" ;;
     cleanup)             cmd_cleanup "$@" ;;
     update-check)   cmd_update_check "$@" ;;
     -h|--help|help) usage ;;
