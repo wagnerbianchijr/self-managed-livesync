@@ -1,0 +1,86 @@
+name: PR Checks
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  syntax:
+    name: Bash syntax
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check livesync.sh
+        run: bash -n livesync.sh
+      - name: Check test_livesync.sh
+        run: bash -n test_livesync.sh
+
+  shellcheck:
+    name: ShellCheck (errors only)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install shellcheck
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+      - name: Lint livesync.sh
+        run: shellcheck --severity=error --shell=bash livesync.sh
+      - name: Lint test_livesync.sh
+        run: shellcheck --severity=error --shell=bash test_livesync.sh
+
+  help-smoke:
+    name: --help smoke tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Make livesync.sh executable
+        run: chmod +x livesync.sh
+      - name: Top-level --help exits 0
+        run: ./livesync.sh --help > /tmp/help.txt
+      - name: Top-level --help lists every command
+        run: |
+          set -e
+          required=(setup start stop logs status check check-connectivity verify reconcile apply-indexes cleanup update-check)
+          for cmd in "${required[@]}"; do
+            if ! grep -qE "^[[:space:]]+${cmd}\b" /tmp/help.txt; then
+              echo "::error::Missing command in --help output: ${cmd}"
+              exit 1
+            fi
+          done
+      - name: Subcommand --help exits 0
+        run: |
+          set -e
+          # Skip stop/status/check — they take no flags and would run their actions.
+          for cmd in setup start logs check-connectivity verify reconcile apply-indexes cleanup update-check; do
+            ./livesync.sh "$cmd" --help > /dev/null
+          done
+
+  flag-parsing:
+    name: Bogus flag is rejected
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Make livesync.sh executable
+        run: chmod +x livesync.sh
+      # cmd_setup processes flags in order, calling `die` on any unknown one.
+      # A trailing `--help` would normally exit 0 via usage(), but if a bogus
+      # flag is parsed first, the parser must die before reaching --help.
+      - name: --bogus-flag must produce non-zero exit and "Unknown option"
+        run: |
+          set +e
+          ./livesync.sh setup --source x --target x --schema public --bogus-flag --help > /tmp/out.txt 2>&1
+          status=$?
+          if [[ "$status" -eq 0 ]]; then
+            echo "::error::Parser accepted --bogus-flag (exit 0); expected non-zero"
+            cat /tmp/out.txt
+            exit 1
+          fi
+          grep -q "Unknown option" /tmp/out.txt || {
+            echo "::error::Expected 'Unknown option' in error output"
+            cat /tmp/out.txt
+            exit 1
+          }
