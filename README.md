@@ -23,6 +23,7 @@ This single-file Bash script handles the full lifecycle: prerequisite installati
   - [verify](#verify)
   - [reconcile](#reconcile)
   - [apply-indexes](#apply-indexes)
+  - [refresh-publication](#refresh-publication)
   - [cutover](#cutover)
   - [cleanup](#cleanup)
   - [update-check](#update-check)
@@ -174,6 +175,12 @@ Full setup: prerequisites check, GUC configuration, publication creation, schema
 | `--table-sync-workers <n>` | live-sync default (4) | Parallel workers for the initial table sync. Higher values trade target IOPS for throughput. |
 | `--table-map <json>` | | Source-to-target table mapping. Repeatable. Example: `'{"source":{"schema":"public","table":"a"},"target":{"schema":"public","table":"b"}}'` |
 | `--copy-data <bool>` | `true` | Set to `false` to skip the initial data copy (CDC-only mode, useful for dry runs). |
+| `--publish-dml <list>` | all four | Comma-separated subset of `insert,update,delete,truncate`. Maps to `CREATE PUBLICATION ... WITH (publish = ...)`. |
+| `--publish-via-partition-root` | | After creation, set `publish_via_partition_root = true` on the publication. Use this when SOURCE has declarative-partitioned tables. |
+| `--with-roles` | | Dump roles via `pg_dumpall --roles-only` (with system roles stripped) and apply to TARGET. **Includes hashed passwords — review before applying.** |
+| `--with-privileges` | | Export schema- and table-level `GRANT` statements from SOURCE via `aclexplode` and apply to TARGET after data sync. |
+| `--with-db-settings` | | Export `ALTER DATABASE … SET` and `ALTER ROLE … IN DATABASE … SET` settings from `pg_db_role_setting` (search_path, statement_timeout, etc.) and apply to TARGET. Some settings (shared library paths, replication tuning) may not apply to a managed Tiger Cloud service — review first. |
+| `--yes`, `-y` | | Skip confirmation prompts for `--with-roles` / `--with-privileges` / `--with-db-settings`. |
 | `--dry-run` | | Validate everything without making changes |
 
 **Example with all skip flags (re-running after partial setup):**
@@ -493,6 +500,18 @@ Apply deferred indexes, constraints, and triggers to TARGET. Used after data syn
 ```
 
 If a cached post-data dump exists (from the setup run), it is applied directly. Otherwise, it dumps post-data DDL from SOURCE and applies it to TARGET. Objects that already exist are silently skipped.
+
+---
+
+### refresh-publication
+
+Pick up `ALTER PUBLICATION … ADD TABLE` / `DROP TABLE` changes without restarting the main livesync container. Wraps the `live-sync refresh-publication` subcommand.
+
+```bash
+./livesync.sh refresh-publication [--env-file <path>]
+```
+
+Use this when you've added or removed tables in the publication on SOURCE and want livesync to start (or stop) replicating them. Without this, publication changes are only picked up on a full container stop/start.
 
 ---
 
