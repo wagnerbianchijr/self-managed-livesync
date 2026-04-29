@@ -2411,7 +2411,45 @@ format_number() {
 }
 
 # Wait for livesync to finish syncing, then run verify
+# Sum row counts on TARGET across the relations still in non-'r' state.
+# Used as a progress signal: a hypertable parent in 'finalize' might keep the
+# pending count at 1 for minutes while chunk data is actively flowing in —
+# row totals catch that, the relation count alone doesn't.
+_pending_target_rows() {
+  local target="$1" subscription="$2"
+
+  # Materialise the (schema, table) list once so we can build a single SQL
+  # batch. Empty list → 0.
+  local pairs
+  pairs=$(psql "$target" -tAX -F'|' -c "
+    SELECT format('%I.%I', schemaname, tablename)
+    FROM _ts_live_sync.subscription_rel
+    WHERE subname = '${subscription}' AND state != 'r';
+  " 2>/dev/null) || pairs=""
+
+  if [[ -z "$pairs" ]]; then
+    echo "0"
+    return
+  fi
+
+  # Build "SELECT (SELECT count(*) FROM s.t) + ..." — one round-trip total.
+  local sum_expr=""
+  while IFS= read -r fqn; do
+    [[ -z "$fqn" ]] && continue
+    if [[ -z "$sum_expr" ]]; then
+      sum_expr="(SELECT count(*) FROM ${fqn})"
+    else
+      sum_expr="${sum_expr} + (SELECT count(*) FROM ${fqn})"
+    fi
+  done <<< "$pairs"
+
+  local total
+  total=$(psql "$target" -tAX -c "SELECT ${sum_expr};" 2>/dev/null) || total="0"
+  echo "${total:-0}"
+}
+
 # Usage: wait_and_verify <target> <subscription> <source> <schemas...>
+# Returns 0 on success (sync complete + verify ran), non-zero if sync stalled.
 wait_and_verify() {
   local target="$1" subscription="$2" source="$3"
   shift 3
@@ -2420,8 +2458,8 @@ wait_and_verify() {
   info "Waiting for initial sync to complete before verifying..."
   info "Polling livesync status (this may take a while for large tables)..."
 
-
-  local max_wait=600
+  local max_wait="${LIVESYNC_MAX_WAIT:-600}"
+  local stuck_threshold="${LIVESYNC_STUCK_THRESHOLD:-300}"
   local elapsed=0
   local interval=10
 
@@ -2447,9 +2485,13 @@ wait_and_verify() {
   # Give livesync a moment to register all chunks (not just the first one)
   sleep 10
 
-  local prev_pending=""
+  # Progress signal: combine three values that all advance during a healthy sync:
+  #   - pending: count of non-'r' relations
+  #   - state_breakdown: per-state counts (catches relation transitions like d→f→r)
+  #   - target_rows: sum of count(*) on TARGET across non-'r' relations
+  # stuck_since only accumulates when ALL THREE are unchanged from the previous tick.
+  local prev_pending="" prev_state_breakdown="" prev_target_rows=""
   local stuck_since=0
-  local stuck_threshold=120  # seconds with no progress before showing details and moving on
 
   while (( elapsed < max_wait )); do
     local pending
@@ -2459,22 +2501,45 @@ wait_and_verify() {
     " 2>/dev/null) || pending="?"
     if [[ "$pending" == "0" ]]; then
       ok "Initial sync complete"
-    
-      break
+      verify_data "$source" "$target" "false" "0" "${schemas[@]}"
+      return 0
     fi
 
-    # Track if we're making progress
-    if [[ "$pending" == "$prev_pending" ]]; then
+    # Per-state breakdown — used both as progress signal and human-readable status.
+    local state_breakdown
+    state_breakdown=$(psql "$target" -tAX -c "
+      SELECT string_agg(state || ':' || c, ',' ORDER BY state)
+      FROM (
+        SELECT state, count(*) AS c
+        FROM _ts_live_sync.subscription_rel
+        WHERE subname = '${subscription}' AND state != 'r'
+        GROUP BY state
+      ) s;
+    " 2>/dev/null) || state_breakdown=""
+
+    # Row total across non-'r' relations on TARGET.
+    local target_rows
+    target_rows=$(_pending_target_rows "$target" "$subscription")
+
+    # Did anything change since the last tick?
+    if [[ "$pending" == "$prev_pending" \
+       && "$state_breakdown" == "$prev_state_breakdown" \
+       && "$target_rows" == "$prev_target_rows" ]]; then
       stuck_since=$((stuck_since + interval))
     else
       stuck_since=0
       prev_pending="$pending"
+      prev_state_breakdown="$state_breakdown"
+      prev_target_rows="$target_rows"
     fi
 
-    # If stuck on the same count, show a summary (not raw OIDs)
+    # Status line: include row total so users can see data flowing even when
+    # the relation count is constant (the bug this fix addresses).
+    info "  ${pending} relation(s) still syncing — TARGET rows: ${target_rows} (${elapsed}s elapsed)"
+
+    # Detailed state breakdown every 60s of unchanged progress.
     if (( stuck_since > 0 && stuck_since % 60 == 0 )); then
-      warn "  ${pending} relation(s) not progressing for ${stuck_since}s"
-      # Show count by state: i=initial copy, d=data copy, s=sync, f=finalize
+      warn "  No progress for ${stuck_since}s — pending=${pending}, target_rows=${target_rows}"
       psql "$target" -tAX -c "
         SELECT '      ' ||
           CASE state
@@ -2488,26 +2553,44 @@ wait_and_verify() {
         WHERE subname = '${subscription}' AND state != 'r'
         GROUP BY state ORDER BY count(*) DESC;
       " 2>/dev/null || true
-    else
-      info "  ${pending} table(s)/chunk(s) still syncing... (${elapsed}s elapsed)"
     fi
 
-    # If stuck beyond threshold, move on to verify
+    # Genuinely stuck — bail out without running verify, and surface the
+    # offending relations so the user has a starting point.
     if (( stuck_since >= stuck_threshold )); then
-      warn "  No progress for ${stuck_threshold}s. Proceeding to verification..."
-    
-      break
+      err "Sync has not progressed for ${stuck_threshold}s. Skipping data verification."
+      err "  Pending relations:"
+      psql "$target" -tAX -c "
+        SELECT '    ' || schemaname || '.' || tablename || ' (' ||
+          CASE state
+            WHEN 'i' THEN 'initial copy'
+            WHEN 'd' THEN 'data copy'
+            WHEN 's' THEN 'sync'
+            WHEN 'f' THEN 'finalize'
+            ELSE state
+          END ||
+          COALESCE(', error: ' || left(last_error, 200), '') || ')'
+        FROM _ts_live_sync.subscription_rel
+        WHERE subname = '${subscription}' AND state != 'r'
+        ORDER BY schemaname, tablename
+        LIMIT 20;
+      " 2>/dev/null || true
+      err "  Investigate with:"
+      err "    ./livesync.sh logs --errors"
+      err "    ./livesync.sh status"
+      err "  Tune the wait window with LIVESYNC_MAX_WAIT (default 600s) and"
+      err "  LIVESYNC_STUCK_THRESHOLD (default 300s) if your tables genuinely"
+      err "  take longer to copy."
+      return 1
     fi
 
     sleep "$interval"
     elapsed=$((elapsed + interval))
   done
-  if (( elapsed >= max_wait )); then
-    warn "Timed out waiting for sync (${max_wait}s). Running verify anyway..."
-  
-  fi
-  verify_data "$source" "$target" "false" "0" "${schemas[@]}"
 
+  err "Timed out waiting for sync after ${max_wait}s. Skipping data verification."
+  err "  Re-run with a larger LIVESYNC_MAX_WAIT or investigate via './livesync.sh logs --errors'."
+  return 1
 }
 
 # Drop subscription on TARGET (so livesync can recreate it cleanly)
