@@ -279,6 +279,8 @@ SETUP OPTIONS
   --skip-update-check       Skip Docker image version check
   --skip-verify             Skip automatic data verification after sync
   --skip-hypertable-creation  Skip automatic hypertable creation on TARGET
+  --skip-replica-identity   Skip ensuring REPLICA IDENTITY on tables without a primary key
+  --skip-identity-relax     Skip relaxing GENERATED ALWAYS AS IDENTITY columns to BY DEFAULT
   --defer-indexes           Defer secondary indexes and FK constraints until after data sync
   --table-sync-workers <n>  Parallel workers for initial table sync (live-sync default: 4)
   --table-map <json>        Source-to-target table mapping (repeatable). Example:
@@ -321,6 +323,7 @@ CUTOVER OPTIONS
                             seconds (default: 600)
   --skip-lag-wait           Skip the lag-watch step (use only if you've already
                             verified lag elsewhere)
+  --skip-identity-restore   Skip restoring GENERATED ALWAYS on TARGET after cutover
   --yes, -y                 Skip confirmation prompt
 
 LOGS OPTIONS
@@ -870,6 +873,204 @@ create_publication() {
   ok "Publication '${pub_name}' created (${pub_tables} table(s) in schema(s): ${schema_list})"
 }
 
+# ─── Replica identity ───────────────────────────────────────────────────────
+# Tables without a primary key need an explicit REPLICA IDENTITY for UPDATE
+# and DELETE replication. Generate ALTER TABLE statements (USING INDEX when a
+# suitable unique index exists, FULL otherwise) and apply them on SOURCE.
+#
+# Compressed hypertables on older TimescaleDB versions reject ALTER TABLE …
+# REPLICA IDENTITY directly. Wrap those in timescaledb_pre_restore() /
+# timescaledb_post_restore() and iterate per chunk.
+ensure_replica_identity() {
+  local source="$1"
+  shift
+  local schemas=("$@")
+
+  info "Ensuring REPLICA IDENTITY on SOURCE tables without a primary key..."
+
+  local arr="ARRAY["
+  local first=true
+  for s in "${schemas[@]}"; do
+    if [[ "$first" == "true" ]]; then first=false; else arr+=","; fi
+    arr+="'${s}'"
+  done
+  arr+="]"
+
+  # ── Plain (non-compressed-hypertable) tables ─────────────────────────────
+  # Returns "ALTER TABLE …" statements for each table without a PK that is
+  # NOT a compressed hypertable (those need the wrapped path below).
+  local stmts
+  stmts=$(psql "$source" -tAX -c "
+    SELECT
+      CASE
+        WHEN i.indexrelid IS NOT NULL THEN
+          format('ALTER TABLE %I.%I REPLICA IDENTITY USING INDEX %I;',
+            n.nspname, c.relname, ic.relname)
+        ELSE
+          format('ALTER TABLE %I.%I REPLICA IDENTITY FULL;',
+            n.nspname, c.relname)
+      END
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    LEFT JOIN pg_constraint pk ON pk.conrelid = c.oid AND pk.contype = 'p'
+    LEFT JOIN LATERAL (
+      SELECT i.indrelid, i.indexrelid
+      FROM pg_index i
+      WHERE i.indrelid = c.oid
+        AND i.indisunique AND i.indisvalid AND i.indpred IS NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM unnest(i.indkey) k
+          JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k
+          WHERE NOT a.attnotnull
+        )
+      LIMIT 1
+    ) i ON true
+    LEFT JOIN pg_class ic ON ic.oid = i.indexrelid
+    LEFT JOIN LATERAL (
+      SELECT 1
+      FROM pg_extension e
+      WHERE e.extname = 'timescaledb'
+    ) ts ON true
+    LEFT JOIN LATERAL (
+      SELECT compression_state
+      FROM _timescaledb_catalog.hypertable h
+      WHERE h.schema_name = n.nspname AND h.table_name = c.relname
+    ) ht ON ts IS NOT NULL
+    WHERE c.relkind = 'r'
+      AND pk.oid IS NULL
+      AND c.relreplident = 'd'
+      AND n.nspname = ANY(${arr})
+      AND COALESCE(ht.compression_state, 0) = 0
+    ORDER BY n.nspname, c.relname;
+  " 2>/dev/null) || stmts=""
+
+  local plain_count=0
+  if [[ -n "$stmts" ]]; then
+    while IFS= read -r stmt; do
+      [[ -z "$stmt" ]] && continue
+      if psql "$source" -v ON_ERROR_STOP=1 -c "$stmt" > /dev/null 2>&1; then
+        plain_count=$((plain_count + 1))
+      else
+        warn "  Failed: ${stmt}"
+      fi
+    done <<< "$stmts"
+    ok "Set REPLICA IDENTITY on ${plain_count} non-compressed table(s)"
+  else
+    info "No non-compressed tables need REPLICA IDENTITY changes"
+  fi
+
+  # ── Compressed hypertables (wrap in pre/post_restore) ───────────────────
+  # Each entry: schema|table
+  local compressed
+  compressed=$(psql "$source" -tAX -F'|' -c "
+    SELECT h.schema_name, h.table_name
+    FROM _timescaledb_catalog.hypertable h
+    JOIN pg_class c ON c.relname = h.table_name
+    JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = h.schema_name
+    LEFT JOIN pg_constraint pk ON pk.conrelid = c.oid AND pk.contype = 'p'
+    WHERE h.compression_state > 0
+      AND pk.oid IS NULL
+      AND c.relreplident = 'd'
+      AND h.schema_name = ANY(${arr})
+    ORDER BY h.schema_name, h.table_name;
+  " 2>/dev/null) || compressed=""
+
+  if [[ -z "$compressed" ]]; then
+    return 0
+  fi
+
+  local compressed_count=0
+  while IFS='|' read -r ht_schema ht_name; do
+    [[ -z "$ht_schema" ]] && continue
+    info "  Setting REPLICA IDENTITY FULL on compressed hypertable ${ht_schema}.${ht_name} (per-chunk wrap)..."
+    if psql "$source" -v ON_ERROR_STOP=1 \
+        -v schema="$ht_schema" -v hypertable="$ht_name" <<'EOSQL' > /dev/null 2>&1
+BEGIN;
+SELECT timescaledb_pre_restore();
+
+SELECT format('ALTER TABLE %I.%I REPLICA IDENTITY FULL;',
+              chunk_schema, chunk_name)
+FROM timescaledb_information.chunks
+WHERE hypertable_schema = :'schema'
+  AND hypertable_name   = :'hypertable'
+\gexec
+
+ALTER TABLE :"schema".:"hypertable" REPLICA IDENTITY FULL;
+
+SELECT timescaledb_post_restore();
+COMMIT;
+EOSQL
+    then
+      compressed_count=$((compressed_count + 1))
+    else
+      warn "  Failed for ${ht_schema}.${ht_name} — review SOURCE logs"
+    fi
+  done <<< "$compressed"
+
+  ok "Set REPLICA IDENTITY on ${compressed_count} compressed hypertable(s)"
+}
+
+# ─── GENERATED ALWAYS AS IDENTITY auto-relax ────────────────────────────────
+# CDC UPDATE replication fails on target tables whose columns are GENERATED
+# ALWAYS AS IDENTITY. Detect such columns on SOURCE, persist them to a TSV,
+# and relax to BY DEFAULT on both ends. cmd_cutover restores ALWAYS on
+# TARGET after cutover.
+relax_generated_always() {
+  local source="$1" target="$2"
+  shift 2
+  local schemas=("$@")
+
+  mkdir -p "$DUMP_DIR"
+  local out="${DUMP_DIR}/generated_always.tsv"
+  : > "$out"
+
+  local arr="ARRAY["
+  local first=true
+  for s in "${schemas[@]}"; do
+    if [[ "$first" == "true" ]]; then first=false; else arr+=","; fi
+    arr+="'${s}'"
+  done
+  arr+="]"
+
+  info "Detecting GENERATED ALWAYS AS IDENTITY columns on SOURCE..."
+
+  local rows
+  rows=$(psql "$source" -tAX -F$'\t' -c "
+    SELECT n.nspname, c.relname, a.attname
+    FROM pg_attribute a
+    JOIN pg_class c ON c.oid = a.attrelid
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE a.attidentity = 'a'
+      AND c.relkind IN ('r', 'p')
+      AND n.nspname = ANY(${arr})
+    ORDER BY n.nspname, c.relname, a.attnum;
+  " 2>/dev/null) || rows=""
+
+  if [[ -z "$rows" ]]; then
+    info "No GENERATED ALWAYS AS IDENTITY columns found"
+    return 0
+  fi
+
+  # Persist the list so cmd_cutover can restore on TARGET
+  printf '%s\n' "$rows" > "$out"
+
+  local n=0
+  while IFS=$'\t' read -r sch tbl col; do
+    [[ -z "$sch" ]] && continue
+    local stmt="ALTER TABLE \"${sch}\".\"${tbl}\" ALTER COLUMN \"${col}\" SET GENERATED BY DEFAULT;"
+    if psql "$source" -v ON_ERROR_STOP=1 -c "$stmt" > /dev/null 2>&1; then
+      psql "$target" -v ON_ERROR_STOP=1 -c "$stmt" > /dev/null 2>&1 \
+        || warn "  TARGET relax failed for ${sch}.${tbl}.${col}"
+      n=$((n + 1))
+    else
+      warn "  SOURCE relax failed for ${sch}.${tbl}.${col}"
+    fi
+  done <<< "$rows"
+
+  ok "Relaxed ${n} GENERATED ALWAYS column(s) to BY DEFAULT on SOURCE and TARGET"
+  info "  Recorded in ${out} — cutover will restore ALWAYS on TARGET"
+}
+
 # ─── Schema dump & restore ───────────────────────────────────────────────────
 # sync_schema SOURCE TARGET SCHEMA1 [SCHEMA2 ...]
 # Dump and restore table structures only (pre-data: tables, PKs, sequences, types).
@@ -1294,6 +1495,8 @@ cmd_setup() {
   TABLE_SYNC_WORKERS=""
   TABLE_MAPS=()
   COPY_DATA=""
+  SKIP_REPLICA_IDENTITY=false
+  SKIP_IDENTITY_RELAX=false
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -1315,6 +1518,8 @@ cmd_setup() {
       --skip-verify)        SKIP_VERIFY=true;        shift ;;
       --defer-indexes)      DEFER_INDEXES=true;      shift ;;
       --skip-hypertable-creation) SKIP_HYPERTABLE=true; shift ;;
+      --skip-replica-identity)  SKIP_REPLICA_IDENTITY=true;  shift ;;
+      --skip-identity-relax)    SKIP_IDENTITY_RELAX=true;    shift ;;
       --dry-run)            DRY_RUN=true;            shift ;;
       -h|--help)            usage ;;
       *)                    die "Unknown option: $1" ;;
@@ -1405,13 +1610,22 @@ cmd_setup() {
   # Step 6: Create publication
   if [[ "$SKIP_PUB" == "true" ]]; then
     info "Skipping publication creation (--skip-publication)"
-  
+
   elif [[ "$DRY_RUN" == "true" ]]; then
     info "[dry-run] Would create publication '${PUBLICATION}' for schema(s): ${schemas_display}"
-  
+
   else
     create_publication "$SOURCE" "$PUBLICATION" "${SCHEMAS[@]}"
-  
+
+  fi
+
+  # Step 6.5: Set REPLICA IDENTITY on tables without a primary key (UPDATE/DELETE workloads)
+  if [[ "$SKIP_REPLICA_IDENTITY" == "true" ]]; then
+    info "Skipping REPLICA IDENTITY check (--skip-replica-identity)"
+  elif [[ "$DRY_RUN" == "true" ]]; then
+    info "[dry-run] Would set REPLICA IDENTITY on SOURCE tables without a primary key"
+  else
+    ensure_replica_identity "$SOURCE" "${SCHEMAS[@]}"
   fi
 
   # Step 7: Schema dump & restore
@@ -1437,14 +1651,25 @@ cmd_setup() {
   if [[ "$SKIP_SCHEMA" == "true" || "$SKIP_HYPERTABLE" == "true" ]]; then
     if [[ "$SKIP_HYPERTABLE" == "true" ]]; then
       info "Skipping hypertable creation (--skip-hypertable-creation)"
-    
+
     fi
   elif [[ "$DRY_RUN" == "true" ]]; then
     info "[dry-run] Would create hypertables on TARGET based on SOURCE configuration"
-  
+
   else
     create_hypertables_on_target "$SOURCE" "$TARGET" "${SCHEMAS[@]}"
-  
+
+  fi
+
+  # Step 7.6: Relax GENERATED ALWAYS AS IDENTITY columns on both ends
+  if [[ "$SKIP_IDENTITY_RELAX" == "true" ]]; then
+    info "Skipping GENERATED ALWAYS relax (--skip-identity-relax)"
+  elif [[ "$DRY_RUN" == "true" ]]; then
+    info "[dry-run] Would detect GENERATED ALWAYS AS IDENTITY columns and relax them to BY DEFAULT on both SOURCE and TARGET"
+  elif [[ "$SKIP_SCHEMA" == "true" ]]; then
+    info "Skipping GENERATED ALWAYS relax (--skip-dump-restore set; assumed handled separately)"
+  else
+    relax_generated_always "$SOURCE" "$TARGET" "${SCHEMAS[@]}"
   fi
 
   # Step 8: Start container
@@ -2582,16 +2807,18 @@ cmd_cutover() {
   local max_wait=600
   local skip_lag_wait=false
   local skip_confirm=false
+  local skip_identity_restore=false
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --env-file)         env_file="$2";       shift 2 ;;
-      --lag-threshold)    lag_threshold="$2";  shift 2 ;;
-      --max-wait)         max_wait="$2";       shift 2 ;;
-      --skip-lag-wait)    skip_lag_wait=true;  shift ;;
-      --yes|-y)           skip_confirm=true;   shift ;;
-      -h|--help)          usage ;;
-      *)                  die "Unknown option: $1" ;;
+      --env-file)               env_file="$2";              shift 2 ;;
+      --lag-threshold)          lag_threshold="$2";         shift 2 ;;
+      --max-wait)               max_wait="$2";              shift 2 ;;
+      --skip-lag-wait)          skip_lag_wait=true;         shift ;;
+      --skip-identity-restore)  skip_identity_restore=true; shift ;;
+      --yes|-y)                 skip_confirm=true;          shift ;;
+      -h|--help)                usage ;;
+      *)                        die "Unknown option: $1" ;;
     esac
   done
 
@@ -2661,6 +2888,27 @@ cmd_cutover() {
 
   # Step 3: Stop livesync container
   stop_container
+
+  # Step 4: Restore GENERATED ALWAYS AS IDENTITY on TARGET (recorded during setup)
+  local tsv="${DUMP_DIR}/generated_always.tsv"
+  if [[ "$skip_identity_restore" == "true" ]]; then
+    info "Skipping GENERATED ALWAYS restore (--skip-identity-restore)"
+  elif [[ ! -s "$tsv" ]]; then
+    info "No GENERATED ALWAYS columns recorded — nothing to restore"
+  else
+    info "Restoring GENERATED ALWAYS on TARGET from ${tsv}..."
+    local restored=0
+    while IFS=$'\t' read -r sch tbl col; do
+      [[ -z "$sch" ]] && continue
+      local stmt="ALTER TABLE \"${sch}\".\"${tbl}\" ALTER COLUMN \"${col}\" SET GENERATED ALWAYS;"
+      if psql "$TARGET" -v ON_ERROR_STOP=1 -c "$stmt" > /dev/null 2>&1; then
+        restored=$((restored + 1))
+      else
+        warn "  Failed: ${stmt}"
+      fi
+    done < "$tsv"
+    ok "Restored GENERATED ALWAYS on ${restored} column(s) on TARGET"
+  fi
 
   ok "=========================================="
   ok "  Cutover complete!"
