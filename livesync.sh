@@ -622,6 +622,44 @@ check_prerequisites() {
 }
 
 # ─── Connectivity tests ─────────────────────────────────────────────────────
+check_postgresql_version() {
+  local label="$1" connstr="$2"
+  local min_version="13.5"
+
+  info "Checking PostgreSQL version (minimum required: ${min_version})..."
+
+  local pg_version_full
+  pg_version_full=$(psql "$connstr" -tAX -c "SELECT version();" 2>/dev/null) || return 1
+
+  # Extract version number (e.g., "13.5" from "PostgreSQL 13.5 on x86_64...")
+  local pg_version
+  pg_version=$(echo "$pg_version_full" | grep -oE "PostgreSQL [0-9]+\.[0-9]+" | head -1 | sed 's/PostgreSQL //')
+
+  if [[ -z "$pg_version" ]]; then
+    err "${label}: Could not determine PostgreSQL version"
+    return 1
+  fi
+
+  # Compare versions: convert X.Y to XY for numeric comparison
+  local current_major current_minor min_major min_minor
+  current_major=$(echo "$pg_version" | cut -d. -f1)
+  current_minor=$(echo "$pg_version" | cut -d. -f2)
+  min_major=$(echo "$min_version" | cut -d. -f1)
+  min_minor=$(echo "$min_version" | cut -d. -f2)
+
+  # Normalize to two-digit numbers for comparison (e.g., 13.5 → 1305)
+  local current_num=$((current_major * 100 + current_minor))
+  local min_num=$((min_major * 100 + min_minor))
+
+  if [[ $current_num -lt $min_num ]]; then
+    err "${label}: PostgreSQL ${pg_version} does not meet minimum requirement of ${min_version}"
+    return 1
+  fi
+
+  ok "${label}: PostgreSQL ${pg_version} (meets requirement: >= ${min_version})"
+  return 0
+}
+
 test_connectivity() {
   local label="$1" connstr="$2" pg_image="$3"
   local masked
@@ -648,6 +686,12 @@ test_connectivity() {
       db_name=$(echo "$result" | grep -v "^-" | grep -v "current_database" | grep -v "^$" | grep -v "(1 row)" | head -1 | awk -F'|' '{gsub(/^ +| +$/,"",$1); print $1}')
       pg_ver=$(echo "$result" | grep -oE "PostgreSQL [0-9]+\.[0-9]+" | head -1)
       ok "${label} is reachable (${db_name}, ${pg_ver:-PostgreSQL})"
+
+      # Verify PostgreSQL version >= 13.5
+      if ! check_postgresql_version "$label" "$connstr"; then
+        return 1
+      fi
+
       return 0
     fi
 
@@ -833,6 +877,90 @@ check_hypertable_compat() {
   else
     ok "SOURCE chunk catalog is compatible with live-sync (dropped column present)"
   fi
+}
+
+# ─── Partitioned-table guard ────────────────────────────────────────────────
+# Live-sync does not support partitioned source tables — neither declarative
+# (CREATE TABLE ... PARTITION BY) nor legacy inheritance (CREATE TABLE ...
+# INHERITS). The recommended migration path is to recreate each partitioned
+# table on SOURCE as a hypertable and COPY the data across before running
+# live-sync. TimescaleDB hypertables themselves are excluded from this check;
+# their chunks live in _timescaledb_internal and replicate via the catalog
+# bridge that check_hypertable_compat validates.
+check_partitioned_tables() {
+  local source="$1"
+  shift
+  local schemas=("$@")
+
+  local arr="ARRAY["
+  local first=true
+  for s in "${schemas[@]}"; do
+    if [[ "$first" == "true" ]]; then first=false; else arr+=","; fi
+    arr+="'${s}'"
+  done
+  arr+="]"
+
+  # Detects both kinds in one query.
+  #   declarative: pg_class.relkind = 'p' (the partition root)
+  #   inheritance: a table that has children via pg_inherits, excluding
+  #                TimescaleDB hypertables (whose chunks live in
+  #                _timescaledb_internal — we filter on child schema)
+  local sql="
+    SELECT n.nspname || '.' || c.relname || E'\t' ||
+           CASE WHEN c.relkind = 'p' THEN 'declarative (PARTITION BY)'
+                ELSE 'legacy (INHERITS)'
+           END
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = ANY(${arr})
+      AND (
+        c.relkind = 'p'
+        OR EXISTS (
+          SELECT 1
+          FROM pg_inherits i
+          JOIN pg_class cc        ON cc.oid = i.inhrelid
+          JOIN pg_namespace cn    ON cn.oid = cc.relnamespace
+          WHERE i.inhparent = c.oid
+            AND LEFT(cn.nspname, 13) <> '_timescaledb_'
+        )
+      )
+    ORDER BY 1;"
+
+  local rows
+  rows=$(psql "$source" -tAX -F $'\t' -c "$sql" 2>/dev/null) || rows=""
+
+  if [[ -z "$rows" ]]; then
+    ok "No partitioned tables detected in selected schema(s)"
+    return 0
+  fi
+
+  local count
+  count=$(printf '%s\n' "$rows" | grep -c $'\t')
+
+  err "=========================================="
+  err "  Partitioned Tables Detected on SOURCE"
+  err "=========================================="
+  err "Found ${count} partitioned table(s) in selected schema(s):"
+  while IFS=$'\t' read -r tbl kind; do
+    [[ -z "$tbl" ]] && continue
+    err "  - ${tbl}  [${kind}]"
+  done <<< "$rows"
+  err ""
+  err "Live-sync does not support replicating partitioned source tables."
+  err "PostgreSQL logical replication does not cascade DML from partition"
+  err "roots / inheritance parents to their children in a way that produces"
+  err "a correct copy on TARGET."
+  err ""
+  err "Required steps before re-running setup (for each partitioned table):"
+  err "  1. On SOURCE, create a NEW regular table with the same schema"
+  err "     (same columns, types, defaults, NOT NULL, primary key)."
+  err "  2. Convert that new table to a TimescaleDB hypertable:"
+  err "       SELECT create_hypertable('schema.new_table', 'time_column');"
+  err "  3. COPY the data from the original partitioned table into the new"
+  err "     hypertable (INSERT ... SELECT, or pg_dump + COPY)."
+  err "  4. Drop or rename the original partitioned table so live-sync sees"
+  err "     only the hypertable, then re-run \`livesync setup\`."
+  die "Aborted — partitioned tables must be converted to hypertables on SOURCE before live-sync can proceed"
 }
 
 # ─── GUC configuration ──────────────────────────────────────────────────────
@@ -1849,6 +1977,10 @@ cmd_setup() {
 
   # Step 4.5: Check TimescaleDB compatibility for hypertable replication
   check_hypertable_compat "$SOURCE" "$TARGET" "${SCHEMAS[@]}"
+
+
+  # Step 4.6: Hard stop if SOURCE has partitioned tables (declarative or legacy)
+  check_partitioned_tables "$SOURCE" "${SCHEMAS[@]}"
 
 
   # ── From here on, steps modify databases or start the container ──

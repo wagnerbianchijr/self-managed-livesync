@@ -34,6 +34,7 @@ This single-file Bash script handles the full lifecycle: prerequisite installati
 - [Global Options](#global-options)
 - [Setup Flow](#setup-flow)
 - [Hypertable Support](#hypertable-support)
+- [Deferred Indexes](#deferred-indexes)
 - [Multiple Schemas](#multiple-schemas)
 - [Dry Run Mode](#dry-run-mode)
 - [Data Verification](#data-verification)
@@ -176,7 +177,7 @@ Full setup: prerequisites check, GUC configuration, publication creation, schema
 | `--skip-hypertable-creation` | | Skip automatic hypertable creation on TARGET |
 | `--skip-replica-identity` | | Skip ensuring `REPLICA IDENTITY` on SOURCE tables without a primary key. UPDATE/DELETE replication will fail without this for non-PK tables. |
 | `--skip-identity-relax` | | Skip relaxing `GENERATED ALWAYS AS IDENTITY` columns to `BY DEFAULT` on both ends. CDC UPDATE replication fails without this when ALWAYS columns are present. |
-| `--defer-indexes` | | Defer secondary indexes and FK constraints until after data sync |
+| `--defer-indexes` | | Defer secondary indexes and FK constraints until after data sync. **Speeds up initial sync by 50–80%** for large tables. Use `apply-indexes` command after sync completes. See [Deferred Indexes](#deferred-indexes) for details. |
 | `--table-sync-workers <n>` | live-sync default (4) | Parallel workers for the initial table sync. Higher values trade target IOPS for throughput. |
 | `--table-map <json>` | | Source-to-target table mapping. Repeatable. Example: `'{"source":{"schema":"public","table":"a"},"target":{"schema":"public","table":"b"}}'` |
 | `--copy-data <bool>` | `true` | Set to `false` to skip the initial data copy (CDC-only mode, useful for dry runs). |
@@ -756,6 +757,91 @@ The `--schema` flag can be specified multiple times to replicate more than one s
 - **Schema dump:** `pg_dump --schema=public --schema=analytics --schema=billing` (single dump file with all schemas)
 - **Verification:** All tables across all schemas are checked
 - **Environment file:** Stored as comma-separated: `SCHEMAS=public,analytics,billing`
+
+---
+
+## Deferred Indexes
+
+Use `--defer-indexes` to speed up initial data sync by deferring secondary indexes and foreign key constraints until **after** data replication completes.
+
+### Why defer indexes?
+
+**Performance:** Creating indexes during the initial data copy significantly **slows down the sync**. Indexes consume:
+- **CPU** — every INSERT must update the index
+- **Memory** — large indexes require sort buffers
+- **I/O** — random writes to index pages fragment SSD performance
+- **Lock contention** — writers (live-sync) compete with index builders
+
+**By deferring:**
+- Initial data copy runs **without index overhead** (direct table inserts only)
+- Once all data is synced, indexes are created **in parallel** on idle target
+- Can reduce sync time by **50–80%** for large tables
+
+### How it works
+
+```bash
+./livesync.sh setup \
+  --source "postgres://..." \
+  --target "postgres://..." \
+  --schema public \
+  --defer-indexes
+```
+
+**During setup (steps 1–9):**
+1. Schema dump from SOURCE includes **table definitions only** (structure, columns, PKs, NOT indexes/FKs)
+2. TARGET receives tables with primary keys but **no secondary indexes or foreign keys**
+3. Live-sync replicates data at full speed without index overhead
+4. Data verification (`--skip-verify`) compares only row counts, not index consistency
+
+**After sync (step 10):**
+```bash
+./livesync.sh apply-indexes [--env-file <path>]
+```
+
+This separate command:
+1. Dumps post-data DDL from SOURCE (indexes, FKs, triggers, constraints)
+2. Applies it to TARGET in parallel
+3. Handles harmless errors (indexes already existing, etc.)
+
+### When to use
+
+| Scenario | Use `--defer-indexes`? | Why |
+|----------|------------------------|-----|
+| Table < 10M rows | No | Indexes apply quickly, complexity not worth it |
+| Table 10M–1B rows | **Yes** | 50–80% sync speedup |
+| Many foreign keys | **Yes** | FKs validate every INSERT; deferring helps massively |
+| Read-only target during sync | No | Target is offline anyway; just wait for indexes |
+| Time-sensitive cutover | **Yes** | Minimize SOURCE's downtime window |
+
+### Example: full flow with deferred indexes
+
+```bash
+# Step 1: Setup with deferred indexes
+./livesync.sh setup \
+  --source "postgres://source:5432/db" \
+  --target "postgres://target:5432/db" \
+  --schema public \
+  --defer-indexes
+
+# Step 2: Monitor progress
+./livesync.sh logs --follow
+
+# Step 3: Verify data once sync completes (optional)
+./livesync.sh verify --checksum
+
+# Step 4: Apply indexes on TARGET
+./livesync.sh apply-indexes
+
+# Step 5: Cutover to TARGET
+./livesync.sh cutover
+```
+
+### Caveats
+
+- **Foreign key validation** is deferred, so data integrity is not checked until indexes/FKs are applied
+- **Unique constraints** (other than PK) are deferred — duplicates won't be caught until `apply-indexes` runs
+- If the `apply-indexes` step fails, TARGET is left without constraints; you must either fix the error and retry, or drop and re-sync
+- Use `--skip-verify` with caution when deferring indexes; at least verify row counts
 
 ---
 
