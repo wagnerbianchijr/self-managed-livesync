@@ -28,7 +28,7 @@ class VerifyCommand(BaseCommand):
             matching, mismatched, mismatches = Verification.verify_row_counts(
                 args.source,
                 args.target,
-                tables=None
+                publication='tiger_livesync_pub'
             )
 
             self.info(f"\nMatching tables: {matching}")

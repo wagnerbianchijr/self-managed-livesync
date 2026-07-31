@@ -34,7 +34,7 @@ class ReconcileCommand(BaseCommand):
             matching, mismatched, mismatches = Verification.verify_row_counts(
                 args.source,
                 args.target,
-                tables=args.tables
+                publication='tiger_livesync_pub'
             )
 
             if mismatched == 0:
