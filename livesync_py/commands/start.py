@@ -1,5 +1,6 @@
 """Start livesync container command."""
 
+from pathlib import Path
 from livesync_py.commands.base import BaseCommand
 from livesync_py.core.docker import Docker, DockerError
 from livesync_py.config import CONTAINER_NAME
@@ -26,7 +27,8 @@ class StartCommand(BaseCommand):
         """
         # Load configuration from env file
         try:
-            self.config = EnvManager.load(args.env_file)
+            env_file = Path(args.env_file) if isinstance(args.env_file, str) else args.env_file
+            self.config = EnvManager.load(env_file)
         except Exception as e:
             self.die(f"Failed to load env file: {e}")
 
