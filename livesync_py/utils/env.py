@@ -115,7 +115,7 @@ export TABLE_MAPS_B64={table_maps_b64}
             livesync_tag=env_dict.get('LIVESYNC_TAG', ''),
             pg_repo=env_dict.get('PG_REPO', ''),
             pg_tag=env_dict.get('PG_TAG', ''),
-            table_sync_workers=int(env_dict.get('TABLE_SYNC_WORKERS', 0)) or None,
+            table_sync_workers=int(env_dict.get('TABLE_SYNC_WORKERS', '0') or '0') or None,
             copy_data=env_dict.get('COPY_DATA', 'true').lower() == 'true',
             table_maps=table_maps,
         )
