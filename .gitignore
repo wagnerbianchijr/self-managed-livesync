@@ -1,5 +1,9 @@
 # Test scripts with embedded credentials
 test_livesync_real_databases.py
+livesync_stress_test.sh
+restart_source_postgres.sh
+run_tests_with_restart.sh
+TEST_SUITE.md
 TESTING.md
 
 # Python
@@ -48,3 +52,11 @@ Thumbs.db
 # Dumps
 /tmp/livesync-dump/
 *.sql.gz
+
+# Repository Structure
+# /bash/        - Original bash livesync.sh version
+# /livesync_py/ - Python OOP port (primary, feature-parity with bash)
+# /lib/         - Shared utilities (postgres helpers)
+# /scripts/     - Test and setup helper scripts
+# /tests/       - Test scenarios and fixtures
+# /docs/        - Documentation
