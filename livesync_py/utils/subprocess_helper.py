@@ -40,6 +40,7 @@ def run_command(
             cwd=cwd,
             capture_output=capture_output,
             text=True,
+            encoding='utf-8',
             env=env,
         )
 

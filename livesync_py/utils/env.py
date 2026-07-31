@@ -74,7 +74,7 @@ export TABLE_MAPS_B64={table_maps_b64}
 
         logger.ok(f"Loaded environment from {env_file}")
 
-        content = env_file.read_text()
+        content = env_file.read_text(encoding='utf-8')
         env_dict = {}
 
         for line in content.split('\n'):

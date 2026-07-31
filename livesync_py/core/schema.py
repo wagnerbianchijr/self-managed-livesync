@@ -85,7 +85,7 @@ class Schema:
             db.disconnect()
 
             # Restore from dump
-            dump_content = dump_file.read_text()
+            dump_content = dump_file.read_text(encoding='utf-8')
             try:
                 db = Database(target, retries=1)
                 db.connect()
@@ -157,7 +157,7 @@ class Schema:
         logger.info("Applying indexes, constraints, and triggers to TARGET...")
 
         try:
-            dump_content = dump_file.read_text()
+            dump_content = dump_file.read_text(encoding='utf-8')
 
             db = Database(target, retries=1)
             db.connect()

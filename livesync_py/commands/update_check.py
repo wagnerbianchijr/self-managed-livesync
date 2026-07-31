@@ -20,8 +20,8 @@ class UpdateCheckCommand(BaseCommand):
         """Add update-check arguments."""
         parser.add_argument(
             '--env-file',
-            type=str,
-            default=str(self.config.env_file),
+            type=Path,
+            default=self.config.env_file,
             help='Path to .env file',
         )
         parser.add_argument(
@@ -42,10 +42,8 @@ class UpdateCheckCommand(BaseCommand):
 
         # Load configuration from env file if it exists
         try:
-            if hasattr(args, 'env_file') and args.env_file:
-                env_file = Path(args.env_file)
-                if env_file.exists():
-                    self.config = EnvManager.load(args.env_file)
+            if hasattr(args, 'env_file') and args.env_file and args.env_file.exists():
+                self.config = EnvManager.load(args.env_file)
         except Exception as e:
             self.warn(f"Could not load env file: {e}")
             # Continue with defaults
@@ -138,6 +136,7 @@ class UpdateCheckCommand(BaseCommand):
                 capture_output=True,
                 timeout=10,
                 text=True,
+                encoding='utf-8',
                 check=True,
             )
 
