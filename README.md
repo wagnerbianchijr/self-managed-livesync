@@ -13,7 +13,7 @@ Manage PostgreSQL logical replication to TimescaleDB targets with either **bash*
 
 ## Quick Start
 
-### Python Version (Recommended)
+### Python Version
 
 ```bash
 cd /root/livesync-repo
@@ -36,7 +36,7 @@ python3 -m livesync_py.main verify \
   --schema myschema
 ```
 
-### Bash Version (Legacy)
+### Bash Version
 
 ```bash
 cd /root/livesync-repo
