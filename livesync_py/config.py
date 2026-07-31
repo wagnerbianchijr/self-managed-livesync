@@ -33,6 +33,7 @@ class LivesyncConfig:
     skip_schema: bool = False
     skip_update_check: bool = False
     skip_verify: bool = False
+    skip_docker: bool = False
     defer_indexes: bool = False
     skip_hypertable: bool = False
     skip_replica_identity: bool = False

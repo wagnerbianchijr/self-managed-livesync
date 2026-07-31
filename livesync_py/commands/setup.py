@@ -39,6 +39,8 @@ class SetupCommand(BaseCommand):
                           help='Skip hypertable creation on TARGET')
         parser.add_argument('--defer-indexes', action='store_true',
                           help='Defer indexes/constraints until after data sync')
+        parser.add_argument('--skip-livesync-docker', action='store_true',
+                          help='Skip starting livesync container (if already running)')
         parser.add_argument('--dry-run', action='store_true',
                           help='Validate without making changes')
         parser.add_argument('--yes', '-y', action='store_true',
@@ -63,6 +65,7 @@ class SetupCommand(BaseCommand):
             skip_schema=args.skip_schema_sync,
             skip_hypertable=args.skip_hypertable_creation,
             defer_indexes=args.defer_indexes,
+            skip_docker=args.skip_livesync_docker,
             dry_run=args.dry_run,
             yes=args.yes,
         )
@@ -193,18 +196,21 @@ class SetupCommand(BaseCommand):
                 self.info("\n[Step 9] Skipping indexes/constraints (--defer-indexes)")
 
             # Step 10: Start container
-            self.info("\n[Step 10] Starting livesync container...")
-            if self.config.dry_run:
-                self.info("[dry-run] Would start livesync container")
+            if self.config.skip_docker:
+                self.info("\n[Step 10] Skipping livesync container start (--skip-livesync-docker)")
             else:
-                start_cmd = StartCommand(self.config)
-                start_cmd.config = self.config
-                # Create mock args with env_file
-                class MockArgs:
-                    env_file = str(self.config.env_file)
-                exit_code = start_cmd.execute(MockArgs())
-                if exit_code != 0:
-                    return exit_code
+                self.info("\n[Step 10] Starting livesync container...")
+                if self.config.dry_run:
+                    self.info("[dry-run] Would start livesync container")
+                else:
+                    start_cmd = StartCommand(self.config)
+                    start_cmd.config = self.config
+                    # Create mock args with env_file
+                    class MockArgs:
+                        env_file = str(self.config.env_file)
+                    exit_code = start_cmd.execute(MockArgs())
+                    if exit_code != 0:
+                        return exit_code
 
             self.ok("\n" + "=" * 42)
             self.ok("  Setup Complete")
