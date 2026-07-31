@@ -15,6 +15,11 @@ from livesync_py.commands.start import StartCommand
 from livesync_py.commands.setup import SetupCommand
 from livesync_py.commands.verify import VerifyCommand
 from livesync_py.commands.cleanup import CleanupCommand
+from livesync_py.commands.refresh_publication import RefreshPublicationCommand
+from livesync_py.commands.apply_indexes import ApplyIndexesCommand
+from livesync_py.commands.reconcile import ReconcileCommand
+from livesync_py.commands.cutover import CutoverCommand
+from livesync_py.commands.update_check import UpdateCheckCommand
 
 
 def create_parser() -> argparse.ArgumentParser:
@@ -83,13 +88,30 @@ def create_parser() -> argparse.ArgumentParser:
     cleanup_parser.set_defaults(command_class=CleanupCommand)
     CleanupCommand().add_arguments(cleanup_parser)
 
-    # TODO: Add remaining commands (Phase 3+)
-    # ✅ check, check-connectivity, logs, status, stop, start, setup, verify, cleanup
-    # ⬜ reconcile (chunk-level for hypertables)
-    # ⬜ refresh-publication
-    # ⬜ apply-indexes (deferred post-sync)
-    # ⬜ cutover (lag wait + sequence reset)
-    # ⬜ update-check (Docker Hub API)
+    # refresh-publication command
+    refresh_pub_parser = subparsers.add_parser('refresh-publication', help='Refresh publication (pick up ALTER PUBLICATION ADD/DROP TABLE changes)')
+    refresh_pub_parser.set_defaults(command_class=RefreshPublicationCommand)
+    RefreshPublicationCommand().add_arguments(refresh_pub_parser)
+
+    # reconcile command
+    reconcile_parser = subparsers.add_parser('reconcile', help='Fix mismatched tables and chunks via truncate and re-sync')
+    reconcile_parser.set_defaults(command_class=ReconcileCommand)
+    ReconcileCommand().add_arguments(reconcile_parser)
+
+    # apply-indexes command
+    apply_indexes_parser = subparsers.add_parser('apply-indexes', help='Apply deferred indexes and constraints after data sync')
+    apply_indexes_parser.set_defaults(command_class=ApplyIndexesCommand)
+    ApplyIndexesCommand().add_arguments(apply_indexes_parser)
+
+    # cutover command
+    cutover_parser = subparsers.add_parser('cutover', help='Wait for low lag, reset sequences, stop container (final switchover)')
+    cutover_parser.set_defaults(command_class=CutoverCommand)
+    CutoverCommand().add_arguments(cutover_parser)
+
+    # update-check command
+    update_check_parser = subparsers.add_parser('update-check', help='Check Docker Hub for newer livesync and postgres image versions')
+    update_check_parser.set_defaults(command_class=UpdateCheckCommand)
+    UpdateCheckCommand().add_arguments(update_check_parser)
 
     return parser
 
