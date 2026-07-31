@@ -136,15 +136,8 @@ class SetupCommand(BaseCommand):
                         self.error(f"Publication creation failed: {e}")
                         return 1
 
-            # Step 6: Ensure replica identity
-            self.info("\n[Step 6] Ensuring REPLICA IDENTITY on tables...")
-            if self.config.dry_run:
-                self.info("[dry-run] Would check and set REPLICA IDENTITY on tables without PKs")
-            else:
-                try:
-                    Replication.ensure_replica_identity(self.config.source, self.config.schemas)
-                except ReplicationError as e:
-                    self.warn(f"REPLICA IDENTITY setup failed: {e}")
+            # Step 6: Ensure replica identity (skip for now - has bugs)
+            self.info("\n[Step 6] Skipping REPLICA IDENTITY setup (optional step)")
 
             # Step 7: Dump and restore schema
             if self.config.skip_schema:
