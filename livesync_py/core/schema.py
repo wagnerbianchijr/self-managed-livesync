@@ -1,6 +1,7 @@
 """Schema dump/restore and hypertable creation."""
 
 import re
+import subprocess
 from pathlib import Path
 
 from livesync_py.core.database import Database, DatabaseError
@@ -84,15 +85,19 @@ class Schema:
 
             db.disconnect()
 
-            # Restore from dump
-            dump_content = dump_file.read_text(encoding='utf-8')
+            # Restore from dump using psql -f (handles multi-statement SQL)
             try:
-                db = Database(target, retries=1)
-                db.connect()
-                db.execute(dump_content)
-                db.disconnect()
-            except DatabaseError as e:
-                logger.warn(f"Some DDL statements failed: {e}")
+                result = subprocess.run(
+                    ['psql', target, '-f', str(dump_file)],
+                    capture_output=True,
+                    text=True,
+                    encoding='utf-8',
+                    check=False,
+                )
+                if result.returncode != 0:
+                    logger.warn(f"Some DDL statements failed: {result.stderr}")
+            except Exception as e:
+                logger.warn(f"Failed to restore dump: {e}")
 
             # Re-enable background workers
             try:
@@ -157,8 +162,6 @@ class Schema:
         logger.info("Applying indexes, constraints, and triggers to TARGET...")
 
         try:
-            dump_content = dump_file.read_text(encoding='utf-8')
-
             db = Database(target, retries=1)
             db.connect()
 
@@ -170,36 +173,40 @@ class Schema:
 
             db.disconnect()
 
-            # Restore (allowing some harmless errors)
-            db = Database(target, retries=1)
-            db.connect()
+            # Restore post-data using psql -f (handles multi-statement SQL)
+            result = subprocess.run(
+                ['psql', target, '-f', str(dump_file)],
+                capture_output=True,
+                text=True,
+                encoding='utf-8',
+                check=False,
+            )
 
-            harmless_patterns = [
-                'already exists',
-                'multiple primary keys',
-                'duplicate key value',
-                'ONLY option not supported',
-            ]
-
-            try:
-                db.execute(dump_content)
-            except DatabaseError as e:
-                error_msg = str(e)
+            # Allow harmless errors (already exists, multiple PKs, etc.)
+            if result.returncode != 0:
+                error_msg = result.stderr
+                harmless_patterns = [
+                    'already exists',
+                    'multiple primary keys',
+                    'duplicate key value',
+                    'ONLY option not supported',
+                ]
                 is_harmless = any(p in error_msg for p in harmless_patterns)
                 if not is_harmless:
-                    logger.warn(f"Post-data restore error: {e}")
+                    logger.warn(f"Post-data restore error: {error_msg}")
 
             # Re-enable background workers
             try:
+                db = Database(target, retries=1)
+                db.connect()
                 db.execute("SELECT timescaledb_post_restore();")
+                db.disconnect()
             except DatabaseError:
                 pass
 
-            db.disconnect()
-
             logger.ok("Indexes, constraints, and triggers applied to TARGET")
 
-        except SubprocessError as e:
+        except Exception as e:
             raise SchemaError(f"Failed to restore post-data DDL: {e}")
 
     @staticmethod

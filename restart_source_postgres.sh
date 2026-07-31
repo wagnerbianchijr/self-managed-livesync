@@ -37,7 +37,7 @@ wait_for_postgres() {
   
   while [ $attempt -lt $max_attempts ]; do
     if check_connectivity; then
-      echo -e "${GREEN}✅ PostgreSQL is online${NC}"
+      echo -e "${GREEN} PostgreSQL is online${NC}"
       return 0
     fi
     
@@ -46,16 +46,16 @@ wait_for_postgres() {
     sleep 1
   done
   
-  echo -e "${RED}❌ PostgreSQL failed to start${NC}"
+  echo -e "${RED} PostgreSQL failed to start${NC}"
   return 1
 }
 
 # Pre-restart check
 echo "Pre-restart checks..."
 if check_connectivity; then
-  echo -e "${GREEN}✅ SOURCE connectivity OK${NC}"
+  echo -e "${GREEN} SOURCE connectivity OK${NC}"
 else
-  echo -e "${RED}❌ Cannot reach SOURCE. Check network/firewall.${NC}"
+  echo -e "${RED} Cannot reach SOURCE. Check network/firewall.${NC}"
   exit 1
 fi
 
@@ -66,7 +66,7 @@ psql "$SOURCE_CONNSTR" -c "SELECT version();" 2>/dev/null | head -1
 
 # Confirm restart
 echo ""
-echo -e "${YELLOW}⚠️  Ready to restart PostgreSQL on $SOURCE_HOST${NC}"
+echo -e "${YELLOW}  Ready to restart PostgreSQL on $SOURCE_HOST${NC}"
 read -p "Continue? (yes/no): " confirm
 
 if [ "$confirm" != "yes" ]; then
