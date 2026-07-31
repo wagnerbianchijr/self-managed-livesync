@@ -52,6 +52,9 @@ class SetupCommand(BaseCommand):
         Returns:
             0 on success, 1 on failure
         """
+        # Convert env_file to Path if it's a string
+        env_file = Path(args.env_file) if isinstance(args.env_file, str) else args.env_file
+
         # Build config
         self.config = LivesyncConfig(
             source=args.source,
@@ -59,7 +62,7 @@ class SetupCommand(BaseCommand):
             schemas=args.schemas,
             publication=args.publication,
             subscription=args.subscription,
-            env_file=args.env_file,
+            env_file=env_file,
             skip_guc=args.skip_guc_config,
             skip_pub=args.skip_publication,
             skip_schema=args.skip_schema_sync,
