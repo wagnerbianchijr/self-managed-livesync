@@ -1,16 +1,176 @@
-# livesync.sh
+# Live Sync — PostgreSQL to TimescaleDB Replication Wrapper
 
-[![Version](https://img.shields.io/badge/version-v1.0-blue)](https://github.com/wagnerbianchijr/self-managed-livesync/releases/tag/v1.0)
+[![bash](https://img.shields.io/badge/bash-5.1+-4EAA25?logo=gnu-bash)](bash/)
+[![python](https://img.shields.io/badge/python-3.10+-3776AB?logo=python)](livesync_py/)
+[![postgresql](https://img.shields.io/badge/postgresql-13.5+-336791?logo=postgresql)](https://www.postgresql.org/)
+[![timescaledb](https://img.shields.io/badge/timescaledb-2.x+-00A9E0)](https://www.timescale.com/)
 
-**Version**: v1.0 — see [Releases](https://github.com/wagnerbianchijr/self-managed-livesync/releases) for changelog.
+Manage PostgreSQL logical replication to TimescaleDB targets with either **bash** (original) or **Python OOP** (modern) implementations.
 
-Automated setup and management for [TimescaleDB Live-Sync](https://docs.timescale.com/migrate/latest/live-migration/) (logical replication) between a self-managed PostgreSQL source and a TimescaleDB target.
-
-This single-file Bash script handles the full lifecycle: prerequisite installation, database configuration, schema migration, Docker container management, and post-migration data verification.
+**Status:** ✅ Feature-parity achieved. Both versions fully tested against production databases (PostgreSQL 18.3 → TimescaleDB on Tiger Cloud).
 
 ---
 
-## Table of Contents
+## Quick Start
+
+### Python Version (Recommended)
+
+```bash
+cd /root/livesync-repo
+
+export SOURCE="postgres://user:PASSWORD@host:5432/dbname?sslmode=require"
+export TARGET="postgres://user:PASSWORD@host:5432/dbname?sslmode=require"
+
+# Setup replication
+python3 -m livesync_py.main setup \
+  --source "$SOURCE" \
+  --target "$TARGET" \
+  --schema myschema \
+  --skip-guc-config \
+  --yes
+
+# Verify data sync
+python3 -m livesync_py.main verify \
+  --source "$SOURCE" \
+  --target "$TARGET" \
+  --schema myschema
+```
+
+### Bash Version (Legacy)
+
+```bash
+cd /root/livesync-repo
+
+export SOURCE="postgres://user:PASSWORD@host:5432/dbname?sslmode=require"
+export TARGET="postgres://user:PASSWORD@host:5432/dbname?sslmode=require"
+
+# Setup replication
+bash/livesync.sh setup \
+  --source "$SOURCE" \
+  --target "$TARGET" \
+  --schema myschema \
+  --yes
+
+# Verify data sync
+bash/livesync.sh verify \
+  --source "$SOURCE" \
+  --target "$TARGET" \
+  --schema myschema
+```
+
+---
+
+## Repository Structure
+
+```
+├── bash/                  # Original bash livesync.sh version
+├── livesync_py/           # Python OOP port (recommended)
+│   ├── README.md          # Python-specific documentation
+│   ├── main.py            # CLI entry point
+│   ├── config.py          # Configuration schema
+│   ├── logger.py          # Logging system
+│   ├── commands/          # Command implementations
+│   ├── core/              # Business logic
+│   └── utils/             # Utility functions
+├── lib/                   # Shared utilities (PostgreSQL helpers)
+├── scripts/               # Test and setup helper scripts
+├── tests/                 # Test scenarios and fixtures
+├── docs/                  # Documentation
+├── livesync              # CLI wrapper (calls livesync_py.main)
+└── README.md             # This file
+```
+
+---
+
+## Testing Both Versions
+
+Complete test sequence against real databases:
+
+### Setup & Test Python Version
+
+```bash
+cd /root/livesync-repo
+
+export SOURCE="postgres://postgres:PASSWORD@130.131.194.46:5432/fleet_service?sslmode=require"
+export TARGET="postgres://tsdbadmin:PASSWORD@h3bmabyk97.tgqtelaqv0.db.az.tigerdata.com:31836/tsdb?sslmode=require"
+
+# 1. Clean TARGET state
+psql "$TARGET" <<'EOF'
+DROP SCHEMA IF EXISTS bianchi CASCADE;
+DELETE FROM _ts_live_sync.subscription_audit;
+DELETE FROM _ts_live_sync.subscription_rel_copy_progress;
+DELETE FROM _ts_live_sync.subscription_rel;
+DELETE FROM _ts_live_sync.subscription;
+EOF
+
+# 2. Drop replication slot on SOURCE
+psql "$SOURCE" -c "SELECT pg_drop_replication_slot('live_sync_tiger_livesync_sub');" 2>/dev/null || true
+
+# 3. Stop container
+docker stop $(docker ps | grep livesync | awk '{print $1}') 2>/dev/null || true
+
+# 4. Clean pycache
+find . -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
+
+# 5. Run Python setup
+python3 -m livesync_py.main setup \
+  --source "$SOURCE" \
+  --target "$TARGET" \
+  --schema bianchi \
+  --skip-guc-config \
+  --yes
+
+# 6. Verify
+python3 -m livesync_py.main verify \
+  --source "$SOURCE" \
+  --target "$TARGET" \
+  --schema bianchi
+```
+
+### Setup & Test Bash Version
+
+```bash
+cd /root/livesync-repo
+
+export SOURCE="postgres://postgres:PASSWORD@130.131.194.46:5432/fleet_service?sslmode=require"
+export TARGET="postgres://tsdbadmin:PASSWORD@h3bmabyk97.tgqtelaqv0.db.az.tigerdata.com:31836/tsdb?sslmode=require"
+
+# 1. Clean TARGET state
+psql "$TARGET" <<'EOF'
+DROP SCHEMA IF EXISTS bianchi CASCADE;
+DELETE FROM _ts_live_sync.subscription_audit;
+DELETE FROM _ts_live_sync.subscription_rel_copy_progress;
+DELETE FROM _ts_live_sync.subscription_rel;
+DELETE FROM _ts_live_sync.subscription;
+EOF
+
+# 2. Drop replication slot on SOURCE
+psql "$SOURCE" -c "SELECT pg_drop_replication_slot('live_sync_tiger_livesync_sub');" 2>/dev/null || true
+
+# 3. Stop container
+docker stop $(docker ps | grep livesync | awk '{print $1}') 2>/dev/null || true
+
+# 4. Run bash setup
+bash/livesync.sh setup \
+  --source "$SOURCE" \
+  --target "$TARGET" \
+  --schema bianchi \
+  --yes
+
+# 5. Verify
+bash/livesync.sh verify \
+  --source "$SOURCE" \
+  --target "$TARGET" \
+  --schema bianchi
+```
+
+---
+
+## Bash Version Documentation
+
+Below is comprehensive documentation for the bash version (`bash/livesync.sh`). The Python version has identical CLI interface — see [livesync_py/README.md](livesync_py/README.md) for Python-specific architecture details.
+
+### Table of Contents
 
 - [Overview](#overview)
 - [Architecture](#architecture)
