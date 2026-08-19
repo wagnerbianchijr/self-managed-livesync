@@ -1,19 +1,18 @@
 """PostgreSQL database operations wrapper."""
 
+import logging
 import time
 from typing import Any, List, Optional, Tuple
 
-try:
-    import psycopg2
-    import psycopg2.extras
-except ImportError:
-    psycopg2 = None
+import psycopg2
+import psycopg2.extras
 
-from livesync_py.logger import get_logger
+logger = logging.getLogger()
 
 
 class DatabaseError(Exception):
     """Database operation failed."""
+
     pass
 
 
@@ -42,20 +41,17 @@ class Database:
         Raises:
             DatabaseError: If connection fails after retries
         """
-        logger = get_logger()
+        # logger = get_logger()
         attempt = 1
 
         while attempt <= self.retries:
             try:
                 self.conn = psycopg2.connect(self.connstr)
-                logger.ok("Database connected")
+                logger.info("Database connected")
                 return
             except psycopg2.Error as e:
                 if attempt < self.retries:
-                    logger.warn(
-                        f"Connection attempt {attempt}/{self.retries} failed. "
-                        f"Retrying in {self.retry_delay}s..."
-                    )
+                    logger.warning(f"Connection attempt {attempt}/{self.retries} failed. Retrying in {self.retry_delay}s...")
                     time.sleep(self.retry_delay)
                 else:
                     logger.error(f"Database connection failed: {e}")
@@ -89,9 +85,7 @@ class Database:
             self.conn.rollback()
             raise DatabaseError(f"Query execution failed: {e}")
 
-    def fetch_one(
-        self, query: str, params: Optional[Tuple] = None
-    ) -> Optional[Tuple]:
+    def fetch_one(self, query: str, params: Optional[Tuple] = None) -> Optional[Tuple]:
         """Execute query and return first row.
 
         Args:
@@ -109,9 +103,7 @@ class Database:
         except psycopg2.Error as e:
             raise DatabaseError(f"Query execution failed: {e}")
 
-    def fetch_all(
-        self, query: str, params: Optional[Tuple] = None
-    ) -> List[Tuple]:
+    def fetch_all(self, query: str, params: Optional[Tuple] = None) -> List[Tuple]:
         """Execute query and return all rows.
 
         Args:
@@ -129,9 +121,7 @@ class Database:
         except psycopg2.Error as e:
             raise DatabaseError(f"Query execution failed: {e}")
 
-    def fetch_one_scalar(
-        self, query: str, params: Optional[Tuple] = None
-    ) -> Optional[Any]:
+    def fetch_one_scalar(self, query: str, params: Optional[Tuple] = None) -> Optional[Any]:
         """Execute query and return first column of first row.
 
         Args:
@@ -144,9 +134,7 @@ class Database:
         row = self.fetch_one(query, params)
         return row[0] if row else None
 
-    def fetch_all_scalar(
-        self, query: str, params: Optional[Tuple] = None
-    ) -> List[Any]:
+    def fetch_all_scalar(self, query: str, params: Optional[Tuple] = None) -> List[Any]:
         """Execute query and return first column of all rows.
 
         Args:

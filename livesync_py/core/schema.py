@@ -1,20 +1,23 @@
 """Schema dump/restore and hypertable creation."""
 
-import re
+import logging
 import subprocess
 from pathlib import Path
 
-from livesync_py.core.database import Database, DatabaseError
-from livesync_py.logger import get_logger
-from livesync_py.utils.subprocess_helper import (
+from utils.subprocess_helper import (
+    SubprocessError,
     run_pg_dump,
     run_psql,
-    SubprocessError,
 )
+
+from core.database import Database, DatabaseError
+
+logger = logging.getLogger()
 
 
 class SchemaError(Exception):
     """Schema operation failed."""
+
     pass
 
 
@@ -38,7 +41,7 @@ class Schema:
             SchemaError: If dump fails
         """
         logger = get_logger()
-        schema_list = ', '.join(schemas)
+        schema_list = ", ".join(schemas)
         logger.info(f"Dumping table structures from SOURCE (pre-data)...")
 
         try:
@@ -49,7 +52,7 @@ class Schema:
                     source,
                     dump_file,
                     schema=schema,
-                    section='pre-data',
+                    section="pre-data",
                     no_privileges=True,
                     no_owner=True,
                 )
@@ -88,10 +91,10 @@ class Schema:
             # Restore from dump using psql -f (handles multi-statement SQL)
             try:
                 result = subprocess.run(
-                    ['psql', target, '-f', str(dump_file)],
+                    ["psql", target, "-f", str(dump_file)],
                     capture_output=True,
                     text=True,
-                    encoding='utf-8',
+                    encoding="utf-8",
                     check=False,
                 )
                 if result.returncode != 0:
@@ -140,7 +143,7 @@ class Schema:
                     source,
                     dump_file,
                     schema=schema,
-                    section='post-data',
+                    section="post-data",
                     no_privileges=True,
                     no_owner=True,
                 )
@@ -175,10 +178,10 @@ class Schema:
 
             # Restore post-data using psql -f (handles multi-statement SQL)
             result = subprocess.run(
-                ['psql', target, '-f', str(dump_file)],
+                ["psql", target, "-f", str(dump_file)],
                 capture_output=True,
                 text=True,
-                encoding='utf-8',
+                encoding="utf-8",
                 check=False,
             )
 
@@ -186,10 +189,10 @@ class Schema:
             if result.returncode != 0:
                 error_msg = result.stderr
                 harmless_patterns = [
-                    'already exists',
-                    'multiple primary keys',
-                    'duplicate key value',
-                    'ONLY option not supported',
+                    "already exists",
+                    "multiple primary keys",
+                    "duplicate key value",
+                    "ONLY option not supported",
                 ]
                 is_harmless = any(p in error_msg for p in harmless_patterns)
                 if not is_harmless:
@@ -230,9 +233,7 @@ class Schema:
             # Check if SOURCE has TimescaleDB
             src_db = Database(source, retries=1)
             src_db.connect()
-            src_tsdb = src_db.fetch_one_scalar(
-                "SELECT extversion FROM pg_extension WHERE extname = 'timescaledb';"
-            )
+            src_tsdb = src_db.fetch_one_scalar("SELECT extversion FROM pg_extension WHERE extname = 'timescaledb';")
             src_db.disconnect()
 
             if not src_tsdb:
@@ -242,9 +243,7 @@ class Schema:
             # Check if TARGET has TimescaleDB
             tgt_db = Database(target, retries=1)
             tgt_db.connect()
-            tgt_tsdb = tgt_db.fetch_one_scalar(
-                "SELECT extversion FROM pg_extension WHERE extname = 'timescaledb';"
-            )
+            tgt_tsdb = tgt_db.fetch_one_scalar("SELECT extversion FROM pg_extension WHERE extname = 'timescaledb';")
             tgt_db.disconnect()
 
             if not tgt_tsdb:
@@ -310,10 +309,7 @@ class Schema:
                     interval_arg = f"INTERVAL '{chunk_interval}'"
 
                 try:
-                    query = (
-                        f"SELECT create_hypertable('{fqn}', '{col_name}', "
-                        f"chunk_time_interval => {interval_arg});"
-                    )
+                    query = f"SELECT create_hypertable('{fqn}', '{col_name}', chunk_time_interval => {interval_arg});"
                     tgt_db.execute(query)
                     logger.ok(f"  Created hypertable {fqn} (column: {col_name}, interval: {chunk_interval})")
                     created += 1

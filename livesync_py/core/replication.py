@@ -4,15 +4,18 @@ Includes publication management helpers adapted from livesync.zip
 Collaboration with Bruno Almeida (bruno@tigerdata.com)
 """
 
+import logging
 from typing import List
 
-from livesync_py.core.database import Database, DatabaseError
-from livesync_py.core.postgres_helpers import PGPublication, PGTable
-from livesync_py.logger import get_logger
+from core.database import Database, DatabaseError
+from core.postgres_helpers import PGPublication, PGTable
+
+logger = logging.getLogger()
 
 
 class ReplicationError(Exception):
     """Replication setup failed."""
+
     pass
 
 
@@ -81,27 +84,27 @@ class Replication:
             db.connect()
 
             expected = {
-                'wal_level': 'logical',
-                'max_wal_senders': '30',
-                'max_replication_slots': '30',
-                'wal_sender_timeout': '0',
-                'max_locks_per_transaction': '1200',
+                "wal_level": "logical",
+                "max_wal_senders": "30",
+                "max_replication_slots": "30",
+                "wal_sender_timeout": "0",
+                "max_locks_per_transaction": "1200",
             }
 
             actual = {}
             for guc in expected.keys():
                 value = db.fetch_one_scalar(f"SHOW {guc};")
-                actual[guc] = str(value) if value else ''
+                actual[guc] = str(value) if value else ""
 
             db.disconnect()
 
             # Check for mismatches
             mismatches = []
             for guc, expected_val in expected.items():
-                actual_val = actual.get(guc, '')
+                actual_val = actual.get(guc, "")
                 # For timeout, 0 is same as unset
-                if guc == 'wal_sender_timeout' and not actual_val:
-                    actual_val = '0'
+                if guc == "wal_sender_timeout" and not actual_val:
+                    actual_val = "0"
                 if actual_val != expected_val:
                     mismatches.append(f"{guc}: expected {expected_val}, got {actual_val}")
 
@@ -121,7 +124,7 @@ class Replication:
         connstr: str,
         pub_name: str,
         schemas: list,
-        publish_dml: str = '',
+        publish_dml: str = "",
         publish_via_partition_root: bool = False,
     ) -> None:
         """Create a publication on SOURCE.
@@ -137,7 +140,7 @@ class Replication:
             ReplicationError: If publication creation fails
         """
         logger = get_logger()
-        schema_list = ', '.join(schemas)
+        schema_list = ", ".join(schemas)
         logger.info(f"Creating publication '{pub_name}' for schema(s) {schema_list}...")
 
         try:
@@ -145,7 +148,7 @@ class Replication:
             db.connect()
 
             # Build CREATE PUBLICATION statement
-            with_clause = ''
+            with_clause = ""
             if publish_dml:
                 with_clause = f" WITH (publish = '{publish_dml}')"
 
@@ -158,16 +161,11 @@ class Replication:
                 db.execute(f"ALTER PUBLICATION {pub_name} SET (publish_via_partition_root = true);")
 
             # Verify publication and count tables
-            table_count = db.fetch_one_scalar(
-                f"SELECT count(*) FROM pg_publication_tables WHERE pubname = '{pub_name}';"
-            )
+            table_count = db.fetch_one_scalar(f"SELECT count(*) FROM pg_publication_tables WHERE pubname = '{pub_name}';")
 
             db.disconnect()
 
-            logger.ok(
-                f"Publication '{pub_name}' created "
-                f"({table_count} table(s) in schema(s): {schema_list})"
-            )
+            logger.ok(f"Publication '{pub_name}' created ({table_count} table(s) in schema(s): {schema_list})")
 
         except DatabaseError as e:
             raise ReplicationError(f"Failed to create publication: {e}")
@@ -187,9 +185,7 @@ class Replication:
             db = Database(connstr, retries=1)
             db.connect()
 
-            count = db.fetch_one_scalar(
-                f"SELECT count(*) FROM pg_publication WHERE pubname = '{pub_name}';"
-            )
+            count = db.fetch_one_scalar(f"SELECT count(*) FROM pg_publication WHERE pubname = '{pub_name}';")
 
             db.disconnect()
             return count > 0
@@ -333,9 +329,7 @@ class Replication:
             db = Database(connstr, retries=1)
             db.connect()
 
-            db.execute(
-                f"ALTER PUBLICATION {pub_name} ADD TABLE {table.full_name()};"
-            )
+            db.execute(f"ALTER PUBLICATION {pub_name} ADD TABLE {table.full_name()};")
 
             db.disconnect()
             logger.ok(f"Added table {table} to publication '{pub_name}'")
@@ -363,9 +357,7 @@ class Replication:
             db = Database(connstr, retries=1)
             db.connect()
 
-            db.execute(
-                f"ALTER PUBLICATION {pub_name} DROP TABLE {table.full_name()};"
-            )
+            db.execute(f"ALTER PUBLICATION {pub_name} DROP TABLE {table.full_name()};")
 
             db.disconnect()
             logger.ok(f"Removed table {table} from publication '{pub_name}'")

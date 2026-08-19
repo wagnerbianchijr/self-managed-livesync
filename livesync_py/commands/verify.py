@@ -1,7 +1,8 @@
 """Verify command: compare data between SOURCE and TARGET."""
 
-from livesync_py.commands.base import BaseCommand
-from livesync_py.core.verification import Verification, VerificationError
+from core.verification import Verification, VerificationError
+
+from commands.base import BaseCommand
 
 
 class VerifyCommand(BaseCommand):
@@ -9,11 +10,11 @@ class VerifyCommand(BaseCommand):
 
     def add_arguments(self, parser) -> None:
         """Add verify-specific arguments."""
-        parser.add_argument('--source', required=True, help='SOURCE connection string')
-        parser.add_argument('--target', required=True, help='TARGET connection string')
-        parser.add_argument('--schema', action='append', required=True, dest='schemas', help='Schema(s) to verify')
-        parser.add_argument('--checksum', action='store_true', help='Use MD5 checksums')
-        parser.add_argument('--checksum-max-rows', type=int, default=1000000, help='Skip checksum for large tables')
+        parser.add_argument("--source", required=True, help="SOURCE connection string")
+        parser.add_argument("--target", required=True, help="TARGET connection string")
+        parser.add_argument("--schema", action="append", required=True, dest="schemas", help="Schema(s) to verify")
+        parser.add_argument("--checksum", action="store_true", help="Use MD5 checksums")
+        parser.add_argument("--checksum-max-rows", type=int, default=1000000, help="Skip checksum for large tables")
 
     def execute(self, args) -> int:
         """Verify data consistency."""
@@ -25,11 +26,7 @@ class VerifyCommand(BaseCommand):
             self.info(f"\nVerifying {', '.join(args.schemas)} between SOURCE and TARGET...")
 
             # Verify row counts
-            matching, mismatched, mismatches = Verification.verify_row_counts(
-                args.source,
-                args.target,
-                publication='tiger_livesync_pub'
-            )
+            matching, mismatched, mismatches = Verification.verify_row_counts(args.source, args.target, publication="tiger_livesync_pub")
 
             self.info(f"\nMatching tables: {matching}")
             self.info(f"Mismatched tables: {mismatched}")

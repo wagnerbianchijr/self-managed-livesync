@@ -1,8 +1,10 @@
 """Apply indexes command: apply deferred post-data DDL."""
 
 from pathlib import Path
-from livesync_py.commands.base import BaseCommand
-from livesync_py.config import DUMP_DIR
+
+from config import DUMP_DIR
+
+from commands.base import BaseCommand
 
 
 class ApplyIndexesCommand(BaseCommand):
@@ -10,9 +12,9 @@ class ApplyIndexesCommand(BaseCommand):
 
     def add_arguments(self, parser) -> None:
         """Add apply-indexes-specific arguments."""
-        parser.add_argument('--source', required=True, help='SOURCE connection string')
-        parser.add_argument('--target', required=True, help='TARGET connection string')
-        parser.add_argument('--schema', action='append', required=True, dest='schemas', help='Schema(s)')
+        parser.add_argument("--source", required=True, help="SOURCE connection string")
+        parser.add_argument("--target", required=True, help="TARGET connection string")
+        parser.add_argument("--schema", action="append", required=True, dest="schemas", help="Schema(s)")
 
     def execute(self, args) -> int:
         """Execute index application."""

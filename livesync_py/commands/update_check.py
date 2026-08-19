@@ -8,9 +8,10 @@ import sys
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from livesync_py.commands.base import BaseCommand
-from livesync_py.config import DEFAULT_LIVESYNC_REPO, DEFAULT_LIVESYNC_TAG
-from livesync_py.utils.env import EnvManager
+from config import DEFAULT_LIVESYNC_REPO, DEFAULT_LIVESYNC_TAG
+from utils.env import EnvManager
+
+from commands.base import BaseCommand
 
 
 class UpdateCheckCommand(BaseCommand):
@@ -19,15 +20,15 @@ class UpdateCheckCommand(BaseCommand):
     def add_arguments(self, parser) -> None:
         """Add update-check arguments."""
         parser.add_argument(
-            '--env-file',
+            "--env-file",
             type=Path,
             default=self.config.env_file,
-            help='Path to .env file',
+            help="Path to .env file",
         )
         parser.add_argument(
-            '--non-interactive',
-            action='store_true',
-            help='Non-interactive mode (no prompts)',
+            "--non-interactive",
+            action="store_true",
+            help="Non-interactive mode (no prompts)",
         )
 
     def execute(self, args) -> int:
@@ -42,7 +43,7 @@ class UpdateCheckCommand(BaseCommand):
 
         # Load configuration from env file if it exists
         try:
-            if hasattr(args, 'env_file') and args.env_file and args.env_file.exists():
+            if hasattr(args, "env_file") and args.env_file and args.env_file.exists():
                 self.config = EnvManager.load(args.env_file)
         except Exception as e:
             self.warn(f"Could not load env file: {e}")
@@ -111,7 +112,7 @@ class UpdateCheckCommand(BaseCommand):
         Returns:
             True if curl found, False otherwise
         """
-        return shutil.which('curl') is not None
+        return shutil.which("curl") is not None
 
     def _fetch_tags(self, repo: str, page_size: int = 50) -> List[str]:
         """Fetch tags from Docker Hub API.
@@ -128,7 +129,7 @@ class UpdateCheckCommand(BaseCommand):
         """
         url = f"https://hub.docker.com/v2/repositories/{repo}/tags/"
         params = f"?page_size={page_size}"
-        cmd = ['curl', '-s', f'{url}{params}']
+        cmd = ["curl", "-s", f"{url}{params}"]
 
         try:
             result = subprocess.run(
@@ -136,7 +137,7 @@ class UpdateCheckCommand(BaseCommand):
                 capture_output=True,
                 timeout=10,
                 text=True,
-                encoding='utf-8',
+                encoding="utf-8",
                 check=True,
             )
 
@@ -144,7 +145,7 @@ class UpdateCheckCommand(BaseCommand):
                 raise Exception(f"curl failed: {result.stderr}")
 
             data = json.loads(result.stdout)
-            tags = [item['name'] for item in data.get('results', [])]
+            tags = [item["name"] for item in data.get("results", [])]
             return tags
 
         except subprocess.TimeoutExpired:
@@ -165,7 +166,7 @@ class UpdateCheckCommand(BaseCommand):
             List of semver-compliant tags
         """
         # Pattern: v{major}.{minor}.{patch} or {major}.{minor}.{patch}
-        semver_pattern = r'^v?\d+\.\d+\.\d+$'
+        semver_pattern = r"^v?\d+\.\d+\.\d+$"
         return [tag for tag in tags if re.match(semver_pattern, tag)]
 
     @staticmethod
@@ -182,9 +183,9 @@ class UpdateCheckCommand(BaseCommand):
             ValueError: If tag is not valid semver
         """
         # Remove leading 'v' if present
-        tag = tag.lstrip('v')
+        tag = tag.lstrip("v")
 
-        parts = tag.split('.')
+        parts = tag.split(".")
         if len(parts) != 3:
             raise ValueError(f"Invalid semver: {tag}")
 

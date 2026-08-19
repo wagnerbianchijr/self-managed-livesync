@@ -1,10 +1,12 @@
 """Start livesync container command."""
 
 from pathlib import Path
-from livesync_py.commands.base import BaseCommand
-from livesync_py.core.docker import Docker, DockerError
-from livesync_py.config import CONTAINER_NAME
-from livesync_py.utils.env import EnvManager
+
+from config import CONTAINER_NAME
+from core.docker import Docker, DockerError
+from utils.env import EnvManager
+
+from commands.base import BaseCommand
 
 
 class StartCommand(BaseCommand):
@@ -13,10 +15,10 @@ class StartCommand(BaseCommand):
     def add_arguments(self, parser) -> None:
         """Add --env-file argument."""
         parser.add_argument(
-            '--env-file',
+            "--env-file",
             type=str,
             default=str(self.config.env_file),
-            help='Path to .env file',
+            help="Path to .env file",
         )
 
     def execute(self, args) -> int:
@@ -39,36 +41,45 @@ class StartCommand(BaseCommand):
         try:
             # Build container arguments
             container_args = [
-                'run',
-                '--publication', self.config.publication,
-                '--subscription', self.config.subscription,
-                '--source', self.config.source,
-                '--target', self.config.target,
+                "run",
+                "--publication",
+                self.config.publication,
+                "--subscription",
+                self.config.subscription,
+                "--source",
+                self.config.source,
+                "--target",
+                self.config.target,
             ]
 
             # Add optional arguments
             if self.config.table_sync_workers:
-                container_args.extend([
-                    '--table-sync-workers',
-                    str(self.config.table_sync_workers),
-                ])
+                container_args.extend(
+                    [
+                        "--table-sync-workers",
+                        str(self.config.table_sync_workers),
+                    ]
+                )
 
             if not self.config.copy_data:
-                container_args.extend(['--copy-data', 'false'])
+                container_args.extend(["--copy-data", "false"])
 
             if self.config.table_maps:
                 for table_map in self.config.table_maps:
                     import json
-                    container_args.extend([
-                        '--table-map',
-                        json.dumps(table_map),
-                    ])
+
+                    container_args.extend(
+                        [
+                            "--table-map",
+                            json.dumps(table_map),
+                        ]
+                    )
 
             # Start container
             Docker.run(
                 image=self.config.livesync_image,
                 name=CONTAINER_NAME,
-                network='host',
+                network="host",
                 detach=True,
                 args=container_args,
             )

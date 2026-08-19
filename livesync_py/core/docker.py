@@ -1,14 +1,17 @@
 """Docker container operations."""
 
+import logging
 import time
 from typing import List, Optional
 
-from livesync_py.utils.subprocess_helper import run_docker, SubprocessError
-from livesync_py.logger import get_logger
+from utils.subprocess_helper import SubprocessError, run_docker
+
+logger = logging.getLogger()
 
 
 class DockerError(Exception):
     """Docker operation failed."""
+
     pass
 
 
@@ -25,13 +28,12 @@ class Docker:
         Raises:
             DockerError: If pull fails
         """
-        logger = get_logger()
         logger.info(f"Pulling Docker image {image}...")
         try:
-            stdout, stderr, code = run_docker(['pull', image], check=False)
+            stdout, stderr, code = run_docker(["pull", image], check=False)
             if code != 0:
                 raise DockerError(f"Failed to pull {image}: {stderr}")
-            logger.ok(f"Image pulled: {image}")
+            logger.info(f"Image pulled: {image}")
         except SubprocessError as e:
             raise DockerError(f"Docker pull failed: {e}")
 
@@ -59,25 +61,24 @@ class Docker:
         Raises:
             DockerError: If run fails
         """
-        logger = get_logger()
         logger.info(f"Starting container '{name}'...")
 
         # Stop existing container if running
         Docker.stop(name, remove=True)
 
-        cmd = ['run']
+        cmd = ["run"]
         if detach:
-            cmd.append('-d')
-        cmd.extend(['--name', name])
-        cmd.extend(['--network', network])
+            cmd.append("-d")
+        cmd.extend(["--name", name])
+        cmd.extend(["--network", network])
 
         if mounts:
             for host_path, container_path in mounts.items():
-                cmd.extend(['-v', f'{host_path}:{container_path}'])
+                cmd.extend(["-v", f"{host_path}:{container_path}"])
 
         if env_vars:
             for key, value in env_vars.items():
-                cmd.extend(['-e', f'{key}={value}'])
+                cmd.extend(["-e", f"{key}={value}"])
 
         cmd.append(image)
 
@@ -88,7 +89,7 @@ class Docker:
             stdout, stderr, code = run_docker(cmd, check=False)
             if code != 0:
                 raise DockerError(f"Failed to start container: {stderr}")
-            logger.ok(f"Container '{name}' started")
+            logger.info(f"Container '{name}' started")
             time.sleep(2)  # Give container time to start
         except SubprocessError as e:
             raise DockerError(f"Docker run failed: {e}")
@@ -101,22 +102,19 @@ class Docker:
             name: Container name
             remove: Also remove the container
         """
-        logger = get_logger()
 
         # Check if running
         try:
-            stdout, stderr, code = run_docker(
-                ['ps', '-q', '-f', f'name={name}'], check=False
-            )
+            stdout, stderr, code = run_docker(["ps", "-q", "-f", f"name={name}"], check=False)
             if code == 0 and stdout.strip():
                 logger.info(f"Stopping container '{name}'...")
-                run_docker(['stop', name], check=False)
+                run_docker(["stop", name], check=False)
         except SubprocessError:
             pass
 
         if remove:
             try:
-                run_docker(['rm', name], check=False)
+                run_docker(["rm", name], check=False)
             except SubprocessError:
                 pass
 
@@ -132,11 +130,11 @@ class Docker:
         Returns:
             Log output as string
         """
-        cmd = ['logs']
+        cmd = ["logs"]
         if follow:
-            cmd.append('-f')
+            cmd.append("-f")
         else:
-            cmd.extend(['--tail', str(tail)])
+            cmd.extend(["--tail", str(tail)])
         cmd.append(name)
 
         try:
@@ -155,9 +153,9 @@ class Docker:
         Returns:
             List of container dicts with keys: Names, Status, Image
         """
-        cmd = ['ps', '--format', 'table {{.Names}}\t{{.Status}}\t{{.Image}}']
+        cmd = ["ps", "--format", "table {{.Names}}\t{{.Status}}\t{{.Image}}"]
         if name:
-            cmd.extend(['-f', f'name={name}'])
+            cmd.extend(["-f", f"name={name}"])
 
         try:
             stdout, stderr, code = run_docker(cmd, check=False)
@@ -165,16 +163,18 @@ class Docker:
                 return []
 
             containers = []
-            for line in stdout.split('\n')[1:]:  # Skip header
+            for line in stdout.split("\n")[1:]:  # Skip header
                 if not line.strip():
                     continue
-                parts = line.split('\t')
+                parts = line.split("\t")
                 if len(parts) >= 3:
-                    containers.append({
-                        'Names': parts[0],
-                        'Status': parts[1],
-                        'Image': parts[2],
-                    })
+                    containers.append(
+                        {
+                            "Names": parts[0],
+                            "Status": parts[1],
+                            "Image": parts[2],
+                        }
+                    )
             return containers
         except SubprocessError:
             return []

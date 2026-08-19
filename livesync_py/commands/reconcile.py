@@ -1,7 +1,8 @@
 """Reconcile command: fix mismatched tables and chunks."""
 
-from livesync_py.commands.base import BaseCommand
-from livesync_py.core.verification import Verification
+from core.verification import Verification
+
+from commands.base import BaseCommand
 
 
 class ReconcileCommand(BaseCommand):
@@ -9,17 +10,17 @@ class ReconcileCommand(BaseCommand):
 
     def add_arguments(self, parser) -> None:
         """Add reconcile-specific arguments."""
-        parser.add_argument('--source', required=True, help='SOURCE connection string')
-        parser.add_argument('--target', required=True, help='TARGET connection string')
-        parser.add_argument('--schema', action='append', dest='schemas', help='Schema(s) to reconcile')
-        parser.add_argument('--table', action='append', dest='tables', help='Specific table(s) to reconcile')
-        parser.add_argument('--all', action='store_true', help='Reconcile all tables')
-        parser.add_argument('--checksum', action='store_true', help='Use checksums for mismatch detection')
-        parser.add_argument('--checksum-max-rows', type=int, default=1000000, help='Skip checksum for large tables')
-        parser.add_argument('--full-table', action='store_true', help='Force full-table truncate')
-        parser.add_argument('--dry-run', action='store_true', help='Show plan without changes')
-        parser.add_argument('--no-restart', action='store_true', help='Skip container restart')
-        parser.add_argument('--yes', '-y', action='store_true', help='Skip confirmation prompts')
+        parser.add_argument("--source", required=True, help="SOURCE connection string")
+        parser.add_argument("--target", required=True, help="TARGET connection string")
+        parser.add_argument("--schema", action="append", dest="schemas", help="Schema(s) to reconcile")
+        parser.add_argument("--table", action="append", dest="tables", help="Specific table(s) to reconcile")
+        parser.add_argument("--all", action="store_true", help="Reconcile all tables")
+        parser.add_argument("--checksum", action="store_true", help="Use checksums for mismatch detection")
+        parser.add_argument("--checksum-max-rows", type=int, default=1000000, help="Skip checksum for large tables")
+        parser.add_argument("--full-table", action="store_true", help="Force full-table truncate")
+        parser.add_argument("--dry-run", action="store_true", help="Show plan without changes")
+        parser.add_argument("--no-restart", action="store_true", help="Skip container restart")
+        parser.add_argument("--yes", "-y", action="store_true", help="Skip confirmation prompts")
 
     def execute(self, args) -> int:
         """Execute reconciliation."""
@@ -31,11 +32,7 @@ class ReconcileCommand(BaseCommand):
             self.info("\n[Step 1] Verifying data between SOURCE and TARGET...")
 
             # Verify to find mismatches
-            matching, mismatched, mismatches = Verification.verify_row_counts(
-                args.source,
-                args.target,
-                publication='tiger_livesync_pub'
-            )
+            matching, mismatched, mismatches = Verification.verify_row_counts(args.source, args.target, publication="tiger_livesync_pub")
 
             if mismatched == 0:
                 self.ok("No mismatches found. All tables consistent.")
