@@ -4,8 +4,9 @@ import shutil
 import subprocess
 from typing import List, Optional
 
-from livesync_py.commands.base import BaseCommand
-from livesync_py.config import LivesyncConfig
+from config import LivesyncConfig
+
+from commands.base import BaseCommand
 
 
 class CheckCommand(BaseCommand):
@@ -24,7 +25,7 @@ class CheckCommand(BaseCommand):
         self.info("Checking prerequisites...")
 
         missing = []
-        tools = ['docker', 'psql', 'pg_dump', 'curl']
+        tools = ["docker", "psql", "pg_dump", "curl"]
 
         for tool in tools:
             if self._check_command(tool):
@@ -34,10 +35,10 @@ class CheckCommand(BaseCommand):
                 missing.append(tool)
 
         # Special check for Docker daemon
-        if 'docker' not in missing:
+        if "docker" not in missing:
             if not self._check_docker_daemon():
                 self.error("Docker is installed but the daemon is not running")
-                missing.append('docker-daemon')
+                missing.append("docker-daemon")
 
         if not missing:
             self.ok("All prerequisites satisfied")
@@ -70,13 +71,13 @@ class CheckCommand(BaseCommand):
         """
         try:
             subprocess.run(
-                ['docker', 'info'],
+                ["docker", "info"],
                 capture_output=True,
                 timeout=5,
                 check=True,
             )
             return True
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        except subprocess.CalledProcessError, subprocess.TimeoutExpired:
             return False
 
     def _suggest_install(self, tool: str) -> None:
@@ -86,11 +87,11 @@ class CheckCommand(BaseCommand):
             tool: Tool name
         """
         suggestions = {
-            'docker': 'https://docs.docker.com/engine/install/',
-            'psql': 'apt install postgresql-client  OR  brew install libpq',
-            'pg_dump': '(usually included with postgresql-client)',
-            'curl': 'apt install curl  OR  brew install curl',
-            'docker-daemon': 'macOS: open -a Docker    Linux: sudo systemctl start docker',
+            "docker": "https://docs.docker.com/engine/install/",
+            "psql": "apt install postgresql-client  OR  brew install libpq",
+            "pg_dump": "(usually included with postgresql-client)",
+            "curl": "apt install curl  OR  brew install curl",
+            "docker-daemon": "macOS: open -a Docker    Linux: sudo systemctl start docker",
         }
         if tool in suggestions:
             self.info(f"  {tool}: {suggestions[tool]}")

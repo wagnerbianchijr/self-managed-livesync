@@ -2,13 +2,14 @@
 
 import subprocess
 from pathlib import Path
-from typing import Optional, List, Tuple
+from typing import List, Optional, Tuple
 
-from livesync_py.logger import get_logger
+from logger import get_logger
 
 
 class SubprocessError(Exception):
     """Subprocess execution failed."""
+
     pass
 
 
@@ -40,7 +41,7 @@ def run_command(
             cwd=cwd,
             capture_output=capture_output,
             text=True,
-            encoding='utf-8',
+            encoding="utf-8",
             env=env,
         )
 
@@ -80,12 +81,12 @@ def run_psql(
     Returns:
         Query output as string
     """
-    cmd = ['psql', connstr]
+    cmd = ["psql", connstr]
     if tuples_only:
-        cmd.append('-t')
+        cmd.append("-t")
     if unaligned:
-        cmd.append('-A')
-    cmd.extend(['-c', query])
+        cmd.append("-A")
+    cmd.extend(["-c", query])
 
     stdout, stderr, code = run_command(cmd, check=False)
     if code != 0:
@@ -111,15 +112,15 @@ def run_pg_dump(
         no_privileges: Omit privileges (GRANT/REVOKE)
         no_owner: Omit ownership info
     """
-    cmd = ['pg_dump', connstr, f'--file={output_file}']
+    cmd = ["pg_dump", connstr, f"--file={output_file}"]
     if no_privileges:
-        cmd.append('--no-privileges')
+        cmd.append("--no-privileges")
     if no_owner:
-        cmd.append('--no-owner')
+        cmd.append("--no-owner")
     if schema:
-        cmd.append(f'--schema={schema}')
+        cmd.append(f"--schema={schema}")
     if section:
-        cmd.append(f'--section={section}')
+        cmd.append(f"--section={section}")
 
     stdout, stderr, code = run_command(cmd, check=False)
     if code != 0:
@@ -136,5 +137,5 @@ def run_docker(cmd_args: List[str], check: bool = True) -> Tuple[str, str, int]:
     Returns:
         Tuple of (stdout, stderr, exit_code)
     """
-    cmd = ['docker'] + cmd_args
+    cmd = ["docker"] + cmd_args
     return run_command(cmd, check=check)

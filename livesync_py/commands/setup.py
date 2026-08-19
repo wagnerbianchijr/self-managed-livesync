@@ -1,17 +1,17 @@
 """Setup command: orchestrate full livesync setup."""
 
-import sys
 from pathlib import Path
 
-from livesync_py.commands.base import BaseCommand
-from livesync_py.commands.start import StartCommand
-from livesync_py.config import LivesyncConfig, DEFAULT_ENV_FILE, DUMP_DIR
-from livesync_py.core.connectivity import Connectivity, ConnectivityError
-from livesync_py.core.docker import Docker
-from livesync_py.core.replication import Replication, ReplicationError
-from livesync_py.core.schema import Schema, SchemaError
-from livesync_py.utils.env import EnvManager
-from livesync_py.utils.uri import mask_uri
+from config import DEFAULT_ENV_FILE, DUMP_DIR, LivesyncConfig
+from core.connectivity import Connectivity, ConnectivityError
+from core.docker import Docker
+from core.replication import Replication, ReplicationError
+from core.schema import Schema, SchemaError
+from utils.env import EnvManager
+from utils.uri import mask_uri
+
+from commands.base import BaseCommand
+from commands.start import StartCommand
 
 
 class SetupCommand(BaseCommand):
@@ -19,32 +19,20 @@ class SetupCommand(BaseCommand):
 
     def add_arguments(self, parser) -> None:
         """Add setup-specific arguments."""
-        parser.add_argument('--source', required=True, help='SOURCE connection string')
-        parser.add_argument('--target', required=True, help='TARGET connection string')
-        parser.add_argument('--schema', action='append', required=True, dest='schemas',
-                          help='Schema to replicate (repeatable)')
-        parser.add_argument('--publication', default='tiger_livesync_pub',
-                          help='Publication name (default: tiger_livesync_pub)')
-        parser.add_argument('--subscription', default='tiger_livesync_sub',
-                          help='Subscription name (default: tiger_livesync_sub)')
-        parser.add_argument('--env-file', type=Path, default=DEFAULT_ENV_FILE,
-                          help='Path to .env file')
-        parser.add_argument('--skip-guc-config', action='store_true',
-                          help='Skip SOURCE GUC configuration')
-        parser.add_argument('--skip-publication', action='store_true',
-                          help='Skip publication creation')
-        parser.add_argument('--skip-schema-sync', action='store_true',
-                          help='Skip schema dump/restore')
-        parser.add_argument('--skip-hypertable-creation', action='store_true',
-                          help='Skip hypertable creation on TARGET')
-        parser.add_argument('--defer-indexes', action='store_true',
-                          help='Defer indexes/constraints until after data sync')
-        parser.add_argument('--skip-livesync-docker', action='store_true',
-                          help='Skip starting livesync container (if already running)')
-        parser.add_argument('--dry-run', action='store_true',
-                          help='Validate without making changes')
-        parser.add_argument('--yes', '-y', action='store_true',
-                          help='Skip confirmation prompts')
+        parser.add_argument("--source", required=True, help="SOURCE connection string")
+        parser.add_argument("--target", required=True, help="TARGET connection string")
+        parser.add_argument("--schema", action="append", required=True, dest="schemas", help="Schema to replicate (repeatable)")
+        parser.add_argument("--publication", default="tiger_livesync_pub", help="Publication name (default: tiger_livesync_pub)")
+        parser.add_argument("--subscription", default="tiger_livesync_sub", help="Subscription name (default: tiger_livesync_sub)")
+        parser.add_argument("--env-file", type=Path, default=DEFAULT_ENV_FILE, help="Path to .env file")
+        parser.add_argument("--skip-guc-config", action="store_true", help="Skip SOURCE GUC configuration")
+        parser.add_argument("--skip-publication", action="store_true", help="Skip publication creation")
+        parser.add_argument("--skip-schema-sync", action="store_true", help="Skip schema dump/restore")
+        parser.add_argument("--skip-hypertable-creation", action="store_true", help="Skip hypertable creation on TARGET")
+        parser.add_argument("--defer-indexes", action="store_true", help="Defer indexes/constraints until after data sync")
+        parser.add_argument("--skip-livesync-docker", action="store_true", help="Skip starting livesync container (if already running)")
+        parser.add_argument("--dry-run", action="store_true", help="Validate without making changes")
+        parser.add_argument("--yes", "-y", action="store_true", help="Skip confirmation prompts")
 
     def execute(self, args) -> int:
         """Execute setup.
@@ -201,9 +189,11 @@ class SetupCommand(BaseCommand):
                 else:
                     start_cmd = StartCommand(self.config)
                     start_cmd.config = self.config
+
                     # Create mock args with env_file
                     class MockArgs:
                         env_file = str(self.config.env_file)
+
                     exit_code = start_cmd.execute(MockArgs())
                     if exit_code != 0:
                         return exit_code

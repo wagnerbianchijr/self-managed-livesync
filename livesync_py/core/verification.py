@@ -1,14 +1,16 @@
 """Data verification and reconciliation."""
 
 import hashlib
-from typing import Tuple, List, Optional
+from typing import List, Optional, Tuple
 
-from livesync_py.core.database import Database, DatabaseError
-from livesync_py.logger import get_logger
+from logger import get_logger
+
+from core.database import Database, DatabaseError
 
 
 class VerificationError(Exception):
     """Verification operation failed."""
+
     pass
 
 
@@ -72,10 +74,10 @@ class Verification:
             db.disconnect()
 
             if not rows:
-                return hashlib.md5(b'').hexdigest()
+                return hashlib.md5(b"").hexdigest()
 
             # Convert rows to string and hash
-            row_strings = '\n'.join(str(row) for row in rows)
+            row_strings = "\n".join(str(row) for row in rows)
             return hashlib.md5(row_strings.encode()).hexdigest()
 
         except DatabaseError as e:
@@ -207,10 +209,7 @@ class Verification:
                     logger.ok(f"  {table}: {src_checksum[:8]}...")
                     matching += 1
                 else:
-                    logger.warn(
-                        f"  {table}: SOURCE={src_checksum[:8]}... "
-                        f"TARGET={tgt_checksum[:8] if tgt_checksum else 'None'}..."
-                    )
+                    logger.warn(f"  {table}: SOURCE={src_checksum[:8]}... TARGET={tgt_checksum[:8] if tgt_checksum else 'None'}...")
                     mismatches.append((table, src_checksum, tgt_checksum))
 
             total_mismatched = len(mismatches)

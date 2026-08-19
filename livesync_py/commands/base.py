@@ -3,8 +3,8 @@
 from abc import ABC, abstractmethod
 from typing import List, Optional
 
-from livesync_py.config import LivesyncConfig
-from livesync_py.logger import get_logger
+from config import LivesyncConfig
+from logger import get_logger
 
 
 class BaseCommand(ABC):

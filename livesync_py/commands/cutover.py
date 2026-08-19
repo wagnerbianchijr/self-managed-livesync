@@ -1,6 +1,6 @@
 """Cutover command: final switchover with lag wait and sequence reset."""
 
-from livesync_py.commands.base import BaseCommand
+from commands.base import BaseCommand
 
 
 class CutoverCommand(BaseCommand):
@@ -8,13 +8,13 @@ class CutoverCommand(BaseCommand):
 
     def add_arguments(self, parser) -> None:
         """Add cutover-specific arguments."""
-        parser.add_argument('--source', required=True, help='SOURCE connection string')
-        parser.add_argument('--target', required=True, help='TARGET connection string')
-        parser.add_argument('--lag-threshold', default='1MB', help='Lag threshold (default: 1MB)')
-        parser.add_argument('--max-wait', type=int, default=600, help='Max wait seconds (default: 600)')
-        parser.add_argument('--skip-lag-wait', action='store_true', help='Skip lag wait')
-        parser.add_argument('--skip-identity-restore', action='store_true', help='Skip identity restore')
-        parser.add_argument('--yes', '-y', action='store_true', help='Skip confirmation')
+        parser.add_argument("--source", required=True, help="SOURCE connection string")
+        parser.add_argument("--target", required=True, help="TARGET connection string")
+        parser.add_argument("--lag-threshold", default="1MB", help="Lag threshold (default: 1MB)")
+        parser.add_argument("--max-wait", type=int, default=600, help="Max wait seconds (default: 600)")
+        parser.add_argument("--skip-lag-wait", action="store_true", help="Skip lag wait")
+        parser.add_argument("--skip-identity-restore", action="store_true", help="Skip identity restore")
+        parser.add_argument("--yes", "-y", action="store_true", help="Skip confirmation")
 
     def execute(self, args) -> int:
         """Execute cutover."""

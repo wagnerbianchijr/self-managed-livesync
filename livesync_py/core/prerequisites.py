@@ -6,12 +6,14 @@ GUC validation adapted from livesync.zip:livesync-checks.py
 
 from typing import Dict, Tuple
 
-from livesync_py.core.database import Database, DatabaseError
-from livesync_py.logger import get_logger
+from logger import get_logger
+
+from core.database import Database, DatabaseError
 
 
 class PrerequisitesError(Exception):
     """Prerequisites validation failed."""
+
     pass
 
 
@@ -163,16 +165,10 @@ class Prerequisites:
                 state, min_dur, max_dur, count = row
                 if min_dur and min_dur > 10:  # 10 seconds
                     has_long_connections = True
-                    logger.warn(
-                        f"Active connections in '{state}' state: {count} connections, "
-                        f"duration: {min_dur:.1f}s to {max_dur:.1f}s"
-                    )
+                    logger.warn(f"Active connections in '{state}' state: {count} connections, duration: {min_dur:.1f}s to {max_dur:.1f}s")
 
             if has_long_connections:
-                logger.warn(
-                    "Consider using a connection pooler (PgBouncer, pgpool-II) "
-                    "to manage connections during replication"
-                )
+                logger.warn("Consider using a connection pooler (PgBouncer, pgpool-II) to manage connections during replication")
 
             return has_long_connections
 

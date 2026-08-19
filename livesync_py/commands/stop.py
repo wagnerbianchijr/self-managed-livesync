@@ -1,8 +1,9 @@
 """Stop container command."""
 
-from livesync_py.commands.base import BaseCommand
-from livesync_py.core.docker import Docker
-from livesync_py.config import CONTAINER_NAME
+from config import CONTAINER_NAME
+from core.docker import Docker
+
+from commands.base import BaseCommand
 
 
 class StopCommand(BaseCommand):

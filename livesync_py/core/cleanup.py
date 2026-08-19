@@ -1,12 +1,14 @@
 """Cleanup operations: drop schemas, publications, containers."""
 
-from livesync_py.core.database import Database, DatabaseError
-from livesync_py.core.docker import Docker, DockerError
-from livesync_py.logger import get_logger
+from logger import get_logger
+
+from core.database import Database, DatabaseError
+from core.docker import Docker, DockerError
 
 
 class CleanupError(Exception):
     """Cleanup operation failed."""
+
     pass
 
 
@@ -32,9 +34,7 @@ class Cleanup:
             db.connect()
 
             # Check if exists
-            exists = db.fetch_one_scalar(
-                f"SELECT count(*) FROM pg_subscription WHERE subname = '{subscription}';"
-            )
+            exists = db.fetch_one_scalar(f"SELECT count(*) FROM pg_subscription WHERE subname = '{subscription}';")
 
             if exists:
                 db.execute(f"DROP SUBSCRIPTION {subscription};")
@@ -66,9 +66,7 @@ class Cleanup:
             db.connect()
 
             # Check if exists
-            exists = db.fetch_one_scalar(
-                f"SELECT count(*) FROM pg_publication WHERE pubname = '{publication}';"
-            )
+            exists = db.fetch_one_scalar(f"SELECT count(*) FROM pg_publication WHERE pubname = '{publication}';")
 
             if exists:
                 db.execute(f"DROP PUBLICATION {publication};")

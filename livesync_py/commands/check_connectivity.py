@@ -1,8 +1,9 @@
 """Check connectivity command."""
 
-from livesync_py.commands.base import BaseCommand
-from livesync_py.core.connectivity import Connectivity, ConnectivityError
-from livesync_py.utils.env import EnvManager
+from core.connectivity import Connectivity, ConnectivityError
+from utils.env import EnvManager
+
+from commands.base import BaseCommand
 
 
 class CheckConnectivityCommand(BaseCommand):
@@ -11,10 +12,10 @@ class CheckConnectivityCommand(BaseCommand):
     def add_arguments(self, parser) -> None:
         """Add --env-file argument."""
         parser.add_argument(
-            '--env-file',
+            "--env-file",
             type=str,
             default=str(self.config.env_file),
-            help='Path to .env file',
+            help="Path to .env file",
         )
 
     def execute(self, args) -> int:

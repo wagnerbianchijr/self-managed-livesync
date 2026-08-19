@@ -1,9 +1,10 @@
 """Cleanup command: remove livesync setup."""
 
-from livesync_py.commands.base import BaseCommand
-from livesync_py.config import CONTAINER_NAME
-from livesync_py.core.cleanup import Cleanup, CleanupError
-from livesync_py.utils.env import EnvManager
+from config import CONTAINER_NAME
+from core.cleanup import Cleanup, CleanupError
+from utils.env import EnvManager
+
+from commands.base import BaseCommand
 
 
 class CleanupCommand(BaseCommand):
@@ -12,25 +13,26 @@ class CleanupCommand(BaseCommand):
     def add_arguments(self, parser) -> None:
         """Add cleanup-specific arguments."""
         parser.add_argument(
-            '--env-file',
+            "--env-file",
             type=str,
             default=str(self.config.env_file),
-            help='Path to .env file',
+            help="Path to .env file",
         )
         parser.add_argument(
-            '--keep-schema',
-            action='store_true',
+            "--keep-schema",
+            action="store_true",
             help="Don't drop schema(s) on TARGET",
         )
         parser.add_argument(
-            '--keep-publication',
-            action='store_true',
+            "--keep-publication",
+            action="store_true",
             help="Don't drop publication on SOURCE",
         )
         parser.add_argument(
-            '--yes', '-y',
-            action='store_true',
-            help='Skip confirmation prompt',
+            "--yes",
+            "-y",
+            action="store_true",
+            help="Skip confirmation prompt",
         )
 
     def execute(self, args) -> int:
@@ -62,7 +64,7 @@ class CleanupCommand(BaseCommand):
 
         if not args.yes:
             response = input("\nProceed? [y/N] ")
-            if response.lower() != 'y':
+            if response.lower() != "y":
                 self.info("Cleanup aborted")
                 return 0
 

@@ -2,10 +2,11 @@
 
 from pathlib import Path
 
-from livesync_py.commands.base import BaseCommand
-from livesync_py.config import DEFAULT_ENV_FILE
-from livesync_py.utils.env import EnvManager
-from livesync_py.utils.subprocess_helper import run_docker, SubprocessError
+from config import DEFAULT_ENV_FILE
+from utils.env import EnvManager
+from utils.subprocess_helper import SubprocessError, run_docker
+
+from commands.base import BaseCommand
 
 
 class RefreshPublicationCommand(BaseCommand):
@@ -14,10 +15,10 @@ class RefreshPublicationCommand(BaseCommand):
     def add_arguments(self, parser) -> None:
         """Add refresh-publication-specific arguments."""
         parser.add_argument(
-            '--env-file',
+            "--env-file",
             type=Path,
             default=DEFAULT_ENV_FILE,
-            help='Path to .env file (default: ~/.live-sync.env)',
+            help="Path to .env file (default: ~/.live-sync.env)",
         )
 
     def execute(self, args) -> int:
@@ -44,15 +45,20 @@ class RefreshPublicationCommand(BaseCommand):
             self.info(f"\n[Step 2] Running live-sync refresh-publication...")
             try:
                 cmd = [
-                    'run',
-                    '--rm',
-                    '--network', 'host',
-                    '-e', f'SOURCE={config.source}',
-                    '-e', f'TARGET={config.target}',
-                    '-e', f'PUBLICATION={config.publication}',
-                    '-e', f'SUBSCRIPTION={config.subscription}',
+                    "run",
+                    "--rm",
+                    "--network",
+                    "host",
+                    "-e",
+                    f"SOURCE={config.source}",
+                    "-e",
+                    f"TARGET={config.target}",
+                    "-e",
+                    f"PUBLICATION={config.publication}",
+                    "-e",
+                    f"SUBSCRIPTION={config.subscription}",
                     config.livesync_image,
-                    'refresh-publication',
+                    "refresh-publication",
                 ]
 
                 stdout, stderr, code = run_docker(cmd, check=False)
