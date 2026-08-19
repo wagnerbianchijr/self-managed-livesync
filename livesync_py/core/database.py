@@ -1,11 +1,13 @@
 """PostgreSQL database operations wrapper."""
 
+import logging
 import time
 from typing import Any, List, Optional, Tuple
 
 import psycopg2
 import psycopg2.extras
-from logger import get_logger
+
+logger = logging.getLogger()
 
 
 class DatabaseError(Exception):
@@ -39,17 +41,17 @@ class Database:
         Raises:
             DatabaseError: If connection fails after retries
         """
-        logger = get_logger()
+        # logger = get_logger()
         attempt = 1
 
         while attempt <= self.retries:
             try:
                 self.conn = psycopg2.connect(self.connstr)
-                logger.ok("Database connected")
+                logger.info("Database connected")
                 return
             except psycopg2.Error as e:
                 if attempt < self.retries:
-                    logger.warn(f"Connection attempt {attempt}/{self.retries} failed. Retrying in {self.retry_delay}s...")
+                    logger.warning(f"Connection attempt {attempt}/{self.retries} failed. Retrying in {self.retry_delay}s...")
                     time.sleep(self.retry_delay)
                 else:
                     logger.error(f"Database connection failed: {e}")

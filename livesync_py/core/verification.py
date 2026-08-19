@@ -1,11 +1,12 @@
 """Data verification and reconciliation."""
 
 import hashlib
+import logging
 from typing import List, Optional, Tuple
 
-from logger import get_logger
-
 from core.database import Database, DatabaseError
+
+logger = logging.getLogger()
 
 
 class VerificationError(Exception):

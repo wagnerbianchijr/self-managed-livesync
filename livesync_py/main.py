@@ -1,6 +1,8 @@
 """CLI entry point for livesync."""
 
 import argparse
+import logging
+import os
 import sys
 from pathlib import Path
 
@@ -18,8 +20,43 @@ from commands.status import StatusCommand
 from commands.stop import StopCommand
 from commands.update_check import UpdateCheckCommand
 from commands.verify import VerifyCommand
-from config import DEFAULT_ENV_FILE, LivesyncConfig
-from logger import init_logger
+
+# from config import DEFAULT_ENV_FILE, LivesyncConfig
+
+console_logging = logging.StreamHandler(
+    stream=sys.stdout,  # Output to stdout instead of stderr as default
+)
+console_logging.setLevel(os.environ.get("LOGLEVEL", "WARNING"))  # Optional: change this handler only log level
+
+logging.basicConfig(
+    # stream=sys.stdout,   # Output to stdout instead of stderr as default
+    format="%(asctime)s.%(msecs)03d: (%(name)s) %(filename)s:%(funcName)s:%(lineno)d %(levelname)s: %(message)s",
+    level=logging.DEBUG,  # This should be as low as the streams
+    handlers=[console_logging],
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+
+# ++ Fine tune these external libs logging if needed
+# logging.getLogger("botocore").propagate = False
+# logging.getLogger("filelock").setLevel(logging.WARNING)
+
+
+if os.environ.get("LOGFILE"):
+    # file_logging = logging.handlers.WatchedFileHandler(logfilename)
+    file_logging = logging.handlers.RotatingFileHandler(
+        os.environ.get("LOGFILE", __file__.replace(".py", "") + ".log"), maxBytes=1024 * 1024 * 100, backupCount=100
+    )
+    file_logging.setFormatter(logging.root.handlers[0].formatter)  # use default formater by default
+    file_logging.setLevel(os.environ.get("LOGFILE_LOGLEVEL", logging.root.level))  # default to root logger level
+
+    if str(os.environ.get("LOGFILE")).endswith(".gz"):
+        # [StackOverflow](https://stackoverflow.com/questions/26279056/python3-compress-logger-module-logs-on-the-fly)
+        import gzip
+
+        file_logging = gzip.open(os.environ.get("LOGFILE"), mode="wt", encoding="utf-8")
+        logging.getLogger().addHandler(logging.StreamHandler(file_logging))
+    else:
+        logging.getLogger().addHandler(file_logging)
 
 
 def create_parser() -> argparse.ArgumentParser:
@@ -126,7 +163,7 @@ def main() -> int:
     args = parser.parse_args()
 
     # Initialize logger with optional file output
-    init_logger(args.log_file)
+    # init_logger(args.log_file)
 
     # No command specified
     if not args.command:

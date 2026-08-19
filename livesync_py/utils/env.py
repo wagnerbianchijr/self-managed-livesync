@@ -2,11 +2,12 @@
 
 import base64
 import json
+import logging
 from pathlib import Path
-from typing import Optional
 
 from config import LivesyncConfig
-from logger import get_logger
+
+logger = logging.getLogger()
 
 
 class EnvManager:
@@ -20,7 +21,6 @@ class EnvManager:
             config: LivesyncConfig instance
             env_file: Path to .env file
         """
-        logger = get_logger()
         logger.info(f"Writing environment file to {env_file}...")
 
         env_file.parent.mkdir(parents=True, exist_ok=True)
@@ -52,7 +52,7 @@ export TABLE_MAPS_B64={table_maps_b64}
 
         env_file.write_text(content)
         env_file.chmod(0o600)
-        logger.ok("Environment file written (permissions: 600)")
+        logger.info("Environment file written (permissions: 600)")
 
     @staticmethod
     def load(env_file: Path) -> LivesyncConfig:
@@ -67,12 +67,11 @@ export TABLE_MAPS_B64={table_maps_b64}
         Raises:
             FileNotFoundError: If env_file does not exist
         """
-        logger = get_logger()
 
         if not env_file.exists():
-            logger.die(f"Environment file not found: {env_file}. Run 'setup' first.")
+            raise Exception(f"Environment file not found: {env_file}. Run 'setup' first.")
 
-        logger.ok(f"Loaded environment from {env_file}")
+        logger.info(f"Loaded environment from {env_file}")
 
         content = env_file.read_text(encoding="utf-8")
         env_dict = {}
@@ -101,7 +100,7 @@ export TABLE_MAPS_B64={table_maps_b64}
                     if line.strip():
                         table_maps.append(json.loads(line))
             except Exception as e:
-                logger.warn(f"Failed to decode TABLE_MAPS: {e}")
+                logger.warning(f"Failed to decode TABLE_MAPS: {e}")
 
         return LivesyncConfig(
             source=env_dict.get("SOURCE", ""),

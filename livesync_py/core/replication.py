@@ -4,12 +4,13 @@ Includes publication management helpers adapted from livesync.zip
 Collaboration with Bruno Almeida (bruno@tigerdata.com)
 """
 
+import logging
 from typing import List
-
-from logger import get_logger
 
 from core.database import Database, DatabaseError
 from core.postgres_helpers import PGPublication, PGTable
+
+logger = logging.getLogger()
 
 
 class ReplicationError(Exception):

@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 
 class ReplicationIdentity(Enum):
     """Replica identity types for logical replication."""
+
     DEFAULT = "d"  # Uses primary key if exists; otherwise no replica identity
     NOTHING = "n"  # No replica identity is logged
     FULL = "f"  # All columns are logged as the replica identity
@@ -225,7 +226,7 @@ class PGPublication:
         with self.conn.cursor(cursor_factory=RealDictCursor) as cur:
             try:
                 cur.execute(f"ALTER PUBLICATION {self.publication_name} DROP TABLE {table_name}")
-            except (psycopg2.errors.UndefinedObject, psycopg2.errors.InvalidParameterValue):
+            except psycopg2.errors.UndefinedObject, psycopg2.errors.InvalidParameterValue:
                 logger.info(f"Table {table_name} not in publication {self.publication_name}")
                 self.conn.rollback()
             except Exception as e:

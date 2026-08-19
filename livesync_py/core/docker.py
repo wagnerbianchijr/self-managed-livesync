@@ -1,10 +1,12 @@
 """Docker container operations."""
 
+import logging
 import time
 from typing import List, Optional
 
-from logger import get_logger
 from utils.subprocess_helper import SubprocessError, run_docker
+
+logger = logging.getLogger()
 
 
 class DockerError(Exception):
@@ -26,13 +28,12 @@ class Docker:
         Raises:
             DockerError: If pull fails
         """
-        logger = get_logger()
         logger.info(f"Pulling Docker image {image}...")
         try:
             stdout, stderr, code = run_docker(["pull", image], check=False)
             if code != 0:
                 raise DockerError(f"Failed to pull {image}: {stderr}")
-            logger.ok(f"Image pulled: {image}")
+            logger.info(f"Image pulled: {image}")
         except SubprocessError as e:
             raise DockerError(f"Docker pull failed: {e}")
 
@@ -60,7 +61,6 @@ class Docker:
         Raises:
             DockerError: If run fails
         """
-        logger = get_logger()
         logger.info(f"Starting container '{name}'...")
 
         # Stop existing container if running
@@ -89,7 +89,7 @@ class Docker:
             stdout, stderr, code = run_docker(cmd, check=False)
             if code != 0:
                 raise DockerError(f"Failed to start container: {stderr}")
-            logger.ok(f"Container '{name}' started")
+            logger.info(f"Container '{name}' started")
             time.sleep(2)  # Give container time to start
         except SubprocessError as e:
             raise DockerError(f"Docker run failed: {e}")
@@ -102,7 +102,6 @@ class Docker:
             name: Container name
             remove: Also remove the container
         """
-        logger = get_logger()
 
         # Check if running
         try:

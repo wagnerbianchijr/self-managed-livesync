@@ -1,9 +1,9 @@
 """Schema dump/restore and hypertable creation."""
 
+import logging
 import subprocess
 from pathlib import Path
 
-from logger import get_logger
 from utils.subprocess_helper import (
     SubprocessError,
     run_pg_dump,
@@ -11,6 +11,8 @@ from utils.subprocess_helper import (
 )
 
 from core.database import Database, DatabaseError
+
+logger = logging.getLogger()
 
 
 class SchemaError(Exception):

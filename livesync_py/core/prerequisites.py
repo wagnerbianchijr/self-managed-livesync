@@ -4,11 +4,12 @@ Collaboration with Bruno Almeida (bruno@tigerdata.com)
 GUC validation adapted from livesync.zip:livesync-checks.py
 """
 
+import logging
 from typing import Dict, Tuple
 
-from logger import get_logger
-
 from core.database import Database, DatabaseError
+
+logger = logging.getLogger()
 
 
 class PrerequisitesError(Exception):

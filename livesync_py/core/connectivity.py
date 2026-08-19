@@ -1,10 +1,12 @@
 """Connectivity and version checks."""
 
+import logging
 import re
 from typing import Tuple
 
-from logger import get_logger
 from utils.uri import mask_uri
+
+logger = logging.getLogger()
 
 from core.database import Database, DatabaseError
 
@@ -32,7 +34,7 @@ class Connectivity:
         Raises:
             ConnectivityError: If connection test fails
         """
-        logger = get_logger()
+        # logger = get_logger()
         masked = mask_uri(connstr)
         logger.info(f"Testing connectivity to {label} ({masked})...")
 
@@ -52,7 +54,7 @@ class Connectivity:
             match = re.search(r"PostgreSQL (\d+\.\d+)", version)
             pg_version = match.group(1) if match else "unknown"
 
-            logger.ok(f"{label} is reachable ({db_name}, PostgreSQL {pg_version})")
+            logger.info(f"{label} is reachable ({db_name}, PostgreSQL {pg_version})")
             return db_name, pg_version
 
         except DatabaseError as e:

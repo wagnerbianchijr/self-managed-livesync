@@ -1,10 +1,11 @@
 """Safe subprocess execution with error capture and logging."""
 
+import logging
 import subprocess
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from logger import get_logger
+logger = logging.getLogger()
 
 
 class SubprocessError(Exception):
@@ -46,7 +47,6 @@ def run_command(
         )
 
         if check and result.returncode != 0:
-            logger = get_logger()
             logger.error(f"Command failed: {' '.join(cmd)}")
             if result.stderr:
                 logger.error(f"stderr: {result.stderr}")
@@ -55,12 +55,10 @@ def run_command(
         return result.stdout, result.stderr, result.returncode
 
     except FileNotFoundError:
-        logger = get_logger()
-        logger.error(f"Command not found: {cmd[0]}")
+        # logger.error(f"Command not found: {cmd[0]}")
         raise SubprocessError(f"Command not found: {cmd[0]}")
-    except Exception as e:
-        logger = get_logger()
-        logger.error(f"Subprocess error: {e}")
+    except Exception:
+        # logger.error(f"Subprocess error: {e}")
         raise
 
 

@@ -1,9 +1,11 @@
 """Cleanup operations: drop schemas, publications, containers."""
 
-from logger import get_logger
+import logging
 
 from core.database import Database, DatabaseError
 from core.docker import Docker, DockerError
+
+logger = logging.getLogger()
 
 
 class CleanupError(Exception):
@@ -26,7 +28,6 @@ class Cleanup:
         Raises:
             CleanupError: If drop fails
         """
-        logger = get_logger()
         logger.info(f"Dropping subscription '{subscription}' on TARGET...")
 
         try:
