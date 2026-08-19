@@ -32,6 +32,7 @@ wheels/
 venv/
 ENV/
 env/
+.venv/
 
 # IDEs
 .vscode/
@@ -60,3 +61,4 @@ Thumbs.db
 # /scripts/     - Test and setup helper scripts
 # /tests/       - Test scenarios and fixtures
 # /docs/        - Documentation
+livesync_py/.python-version
